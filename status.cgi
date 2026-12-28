@@ -1,6 +1,8 @@
 #!/usr/bin/env perl
 
 require './zfsmanager-lib.pl';
+local $display_probes = {};
+local $ENV{LC_ALL} = 'C';
 ReadParse();
 
 sub parse_scrub_scan_metrics
@@ -125,12 +127,13 @@ my $can_snap_destroy = $config{'snap_destroy'} eq '1' && has_acl_permission('usn
 #show pool status
 if ($in{'pool'})
 {
-if ($in{'pool'} !~ /^[a-zA-Z0-9\.\-\_]+$/) { error($text{'error_invalid_pool'} || "Invalid pool name"); }
+if ($in{'pool'} !~ /^[a-zA-Z0-9\.\-\_]+$/) { zfs_error($text{'error_invalid_pool'} || "Invalid pool name"); }
 ui_print_header(undef, $text{'status_title'}, "", undef, 1, 1);
 
 #Show pool information
 my $output = pool_status_output($in{'pool'});
-my %datasets = list_zfs("-r ".$in{'pool'});
+my $columns = join ',', 'type', grep { length && $_ ne 'type' } split /,/, $config{list_zfs};
+my %datasets = list_zfs("-r ".$in{'pool'},$columns);
 ui_zpool_list($in{'pool'}, undef, $output, \%datasets);
 
 #show properties for pool
@@ -138,7 +141,7 @@ my $pool_properties = ui_zpool_properties($in{'pool'});
 
 #Show associated file systems
 
-ui_zfs_list(undef, undef, undef, \%datasets);
+ui_zfs_list(undef, undef, undef, \%datasets,$columns);
 
 #Show device configuration
 #TODO: show devices by vdev hierarchy
@@ -159,10 +162,11 @@ foreach $key (sort {$a <=> $b} (keys %status))
 			{ 'cmd' => 'replace', 'pool' => $status{0}{pool}, 'vdev' => $status{$key}{name}, 'xnavigation' => 1 },
 			"Are you sure you want to replace disk ".$status{$key}{name}."?");
 	}
-	my $prefix = $status{$key}{parent} eq 'pool' ? '' : '|_';
+	$action .= ' '.disk_links($disk);
+    my $prefix = $status{$key}{parent} eq 'pool' ? '' : '|_';
 	my $link = "<a href='config-vdev.cgi?pool=".u($status{0}{pool})."&dev=$key&expected=".u($status{$key}{name})."&xnavigation=1'>".$prefix.h($status{$key}{name})."</a>";
 	my $temperature = $disk eq '-' ? '-' : ui_disk_temperature($temp);
-	print ui_columns_row([$link, h($disk), h($label), h($status{$key}{state}), h($status{$key}{read}), h($status{$key}{write}), h($status{$key}{cksum}), h($model), h($serial), $temperature, $smart, $action]);
+	print ui_columns_row([$link, h($disk), h($label), status_badge($status{$key}{state}), ui_error_count($status{$key}{read}), ui_error_count($status{$key}{write}), ui_error_count($status{$key}{cksum}), h($model), h($serial), $temperature, $smart, $action]);
 	
 }
 print ui_columns_end();
@@ -175,7 +179,10 @@ my $show_pool_io_counters = !$has_device_rows ||
 	($status{0}{read} && $status{0}{read} ne '0') ||
 	($status{0}{write} && $status{0}{write} ne '0') ||
 	($status{0}{cksum} && $status{0}{cksum} ne '0');
-print ui_table_row("<b>Scan:</b>", h($scan_summary));
+my $scan_level = $scan_summary =~ /\b(?:failed|[1-9]\d* errors?)\b/i ? 'danger' :
+                 $scan_summary =~ /\b(?:canceled|cancelled|paused)\b/i ? 'warning' :
+                 $scan_summary =~ /\b0 errors?\b/i ? 'success' : 'info';
+print ui_table_row("<b>Scan:</b>", status_badge($scan_summary,$scan_level));
 if ($scan->{in_progress}) {
 	print ui_table_row("<b>Started:</b>", h($scan->{time})) if $scan->{time};
 	print ui_table_row("<b>Progress:</b>", h($scan->{progress_pct})) if $scan->{progress_pct};
@@ -197,17 +204,17 @@ if ($scan->{in_progress}) {
 	}
 }
 if ($show_pool_io_counters) {
-	print ui_table_row("<b>Read:</b>", h($status{0}{read}));
-	print ui_table_row("<b>Write:</b>", h($status{0}{write}));
-	print ui_table_row("<b>Checksum:</b>", h($status{0}{cksum}));
+	print ui_table_row("<b>Read:</b>", ui_error_count($status{0}{read}));
+	print ui_table_row("<b>Write:</b>", ui_error_count($status{0}{write}));
+	print ui_table_row("<b>Checksum:</b>", ui_error_count($status{0}{cksum}));
 }
-print ui_table_row("<b>Errors:</b>", h($status{0}{errors}));
+print ui_table_row("<b>Errors:</b>", status_badge($status{0}{errors}, ($status{0}{errors} // '') =~ /^No known data errors/i ? 'success' : 'danger'));
 print ui_table_end();
 
 if ($status{0}{status} or $status{0}{action} or $status{0}{see}) {
 	print ui_table_start("Attention", "width=100%", "10");
-	if ($status{0}{status}) { print ui_table_row("Status:", h($status{0}{status})); }
-	if ($status{0}{action}) { print ui_table_row("Action:", h($status{0}{action})); }
+	if ($status{0}{status}) { print ui_table_row("Status:", status_badge($status{0}{status}, ($status{0}{state} // '') eq 'ONLINE' ? 'warning' : 'danger')); }
+	if ($status{0}{action}) { print ui_table_row("Action:", status_badge($status{0}{action},'info')); }
 	if ($status{0}{see}) { print ui_table_row("See:", h($status{0}{see})); }
 	print ui_table_end();
 }
@@ -217,7 +224,7 @@ if ($status{0}{status} or $status{0}{action} or $status{0}{see}) {
 print ui_table_start("Tasks", "width=100%", "10", ['align=left'] );
 my $pool_task_rows = 0;
 if ($can_zfs_props) {
-	print ui_table_row("New file system: ", "<a href='create.cgi?create=zfs&parent=".u($in{pool})."&xnavigation=1'>Create file system</a>");
+    print ui_table_row($text{dataset_name}, "<a href='create.cgi?create=zfs&amp;parent=".u($in{pool})."&amp;xnavigation=1'>".h($text{new_fs})."</a>");
 	$pool_task_rows++;
 }
 if ($can_pool_props) {
@@ -231,7 +238,8 @@ if ($can_pool_props) {
 	}
 	$pool_task_rows++;
 	my $upgrade = pool_upgrade_info($in{'pool'}, $pool_properties, $status{0});
-	my $upgrade_row = h($upgrade->{message});
+	my $upgrade_row = status_badge($upgrade->{message}, $upgrade->{available} ? 'info' :
+        $upgrade->{message} =~ /No upgrade (?:available|indicated)/ ? 'success' : 'warning');
 	if ($upgrade->{available}) {
 		$upgrade_row .= ' &nbsp; '.ui_post_action_link('Upgrade pool', 'cmd.cgi',
 			{ 'cmd' => 'upgrade', 'pool' => $in{pool}, 'xnavigation' => 1 });
@@ -247,17 +255,17 @@ if ($can_pool_destroy) {
 	$pool_task_rows++;
 }
 if (!$pool_task_rows) {
-	print ui_table_row("Info", "No actions available for your ACL.");
+	print ui_table_row("Info", result_box('info',"No actions available for your ACL."));
 }
 print ui_table_end();
 
-ui_print_footer('index.cgi?xnavigation=1', $text{'index_return'});
+ui_print_footer('index.cgi?mode=pools&xnavigation=1', $text{index_return});
 }
 
 #show filesystem status
 if ($in{'zfs'})
 {
-	if (!is_valid_zfs_name($in{'zfs'})) { error($text{'error_invalid_zfs'} || "Invalid filesystem name"); }
+	if (!is_valid_zfs_name($in{'zfs'})) { zfs_error($text{'error_invalid_zfs'} || "Invalid filesystem name"); }
 	ui_print_header(undef, "ZFS File System", "", undef, 1, 1);
 	#start status tab
 	my %children = list_zfs("-d1 ".$in{'zfs'});
@@ -278,14 +286,15 @@ if ($in{'zfs'})
 	#--tasks table--
 	print ui_table_start("Tasks", "width=100%", "10");
 	my $zfs_task_rows = 0;
-	if ($can_zfs_props) {
-		my $snap_form = ui_create_snapshot($in{'zfs'});
-		if ($snap_form ne '') {
-			print ui_table_row("Snapshot: ", $snap_form);
-			$zfs_task_rows++;
-		}
-		print ui_table_row("New file system: ", "<a href='create.cgi?create=zfs&parent=".u($in{'zfs'})."&xnavigation=1'>Create child file system</a>");
-		$zfs_task_rows++;
+	if (exists $current{$in{zfs}} && can_create_snapshot()) {
+        print ui_table_row($text{tab_snap},ui_create_snapshot($in{zfs}));
+        $zfs_task_rows++;
+    }
+    if ($can_zfs_props) {
+        if (($hash{$in{zfs}}{type}{value} // '') eq 'filesystem') {
+            print ui_table_row($text{dataset_name}, "<a href='create.cgi?create=zfs&amp;parent=".u($in{zfs})."&amp;xnavigation=1'>".h($text{new_fs})."</a>");
+            $zfs_task_rows++;
+        }
 		if (index($in{'zfs'}, '/') != -1) {
 			print ui_table_row("Rename: ", "<a href='create.cgi?rename=".u($in{'zfs'})."&xnavigation=1'>Rename ".h($in{'zfs'})."</a>");
 			$zfs_task_rows++;
@@ -302,17 +311,17 @@ if ($in{'zfs'})
 		$zfs_task_rows++;
 	}
 	if (!$zfs_task_rows) {
-		print ui_table_row("Info", "No actions available for your ACL.");
+		print ui_table_row("Info", result_box('info',"No actions available for your ACL."));
 	}
 	print ui_table_end();
 	if (index($in{'zfs'}, '/') != -1) {
 		my %parent = find_parent($in{'zfs'});
 		ui_print_footer(
-			'index.cgi?mode=zfs&xnavigation=1', $text{'zfs_return'},
+			'index.cgi?mode=pools&xnavigation=1', $text{index_return},
 			'status.cgi?zfs='.u($parent{'filesystem'}).'&xnavigation=1', h($parent{'filesystem'})
 		);
 	} else {
-		ui_print_footer('index.cgi?mode=zfs&xnavigation=1', $text{'zfs_return'});
+		ui_print_footer('index.cgi?mode=pools&xnavigation=1', $text{index_return});
 	}
 	
 }
@@ -321,7 +330,7 @@ if ($in{'zfs'})
 #show status of current snapshot
 if ($in{'snap'})
 {
-	if (!is_valid_zfs_name($in{'snap'})) { error($text{'error_invalid_snap'} || "Invalid snapshot name"); }
+	if (!is_valid_zfs_name($in{'snap'})) { zfs_error($text{'error_invalid_snap'} || "Invalid snapshot name"); }
 	ui_print_header(undef, $text{'snapshot_title'}, "", undef, 1, 1);
 	%snapshot = list_snapshots($in{'snap'});
 	print ui_columns_start([ "Snapshot", "Used", "Refer" ]);
@@ -339,9 +348,8 @@ if ($in{'snap'})
 	#--tasks table--
 	print ui_table_start('Tasks', 'width=100%', undef);
 print ui_table_row('Differences', "<a href='diff.cgi?snap=".u($in{snap})."&xnavigation=1'>Show differences in ".h($in{'snap'})."</a>");
+print ui_table_row($text{dataset_name}, "<a href='status.cgi?zfs=".u($zfs)."&amp;xnavigation=1'>".h($zfs)."</a>");
 if ($can_zfs_props) {
-	my $snap_form = ui_create_snapshot($zfs);
-	if ($snap_form ne '') { print ui_table_row("Snapshot: ", $snap_form); }
 	print ui_table_row("Rename: ", "<a href='create.cgi?rename=".u($in{'snap'})."&xnavigation=1'>Rename ".h($in{'snap'})."</a>");
 	print ui_table_row("Send: ", ui_post_action_link('Send '.$in{'snap'}.' to gzip', 'cmd.cgi',
 		{ 'cmd' => 'send', 'snap' => $in{'snap'}, 'xnavigation' => 1 })) if $config{'snap_properties'} eq '1';
@@ -357,5 +365,6 @@ if ($can_snap_destroy) {
 }
 	print ui_table_end();
 	%parent = find_parent($in{'snap'});
-ui_print_footer('status.cgi?zfs='.u($parent{'filesystem'}).'&xnavigation=1', h($parent{'filesystem'}));
+ui_print_footer('status.cgi?zfs='.u($parent{'filesystem'}).'&xnavigation=1', h($parent{'filesystem'}),
+    'index.cgi?mode=snapshot&pool='.u($parent{pool}).'&xnavigation=1', $text{tab_snap});
 }

@@ -4,3 +4,6 @@ usnap_destroy=1
 upool_properties=1
 uzfs_properties=1
 urollback=1
+usmart_refresh=1
+uexpand=1
+uforce_pool=1

@@ -1,32 +1,39 @@
 #!/usr/bin/env perl
 
 require './zfsmanager-lib.pl';
+local $display_probes = {};
+local $ENV{LC_ALL} = 'C';
 ReadParse();
 use Data::Dumper;
 my $can_pool_props = has_acl_permission('upool_properties');
 
-if (!is_valid_pool_name($in{'pool'})) { error($text{'error_invalid_pool'} || "Invalid pool name"); }
-if (!is_valid_dev_index($in{'dev'})) { error("Invalid device index"); }
+if (!is_valid_pool_name($in{'pool'})) { zfs_error($text{'error_invalid_pool'} || "Invalid pool name"); }
+if (!is_valid_dev_index($in{'dev'})) { zfs_error("Invalid device index"); }
 
-ui_print_header(undef, $text{'vdev_title'}, "", undef, 1, 1);
+ui_print_header(undef, $text{'vdev_title'}, "", 'intro', 1, 1);
 
 my $output = pool_status_output($in{'pool'});
 my %status = zpool_status($in{'pool'}, $output);
-if (!defined $status{$in{'dev'}}{name}) { error("Unknown device index"); }
+if (!defined $status{$in{'dev'}}{name}) { zfs_error("Unknown device index"); }
 if (defined $in{'expected'} && $in{'expected'} ne $status{$in{'dev'}}{name}) {
-	error("The device list has changed. Reopen the pool and select the device again.");
+	zfs_error("The device list has changed. Reopen the pool and select the device again.");
 }
 my %smart_cache;
 my ($model, $serial, $temp, $size, $label, $disk) = get_disk_details($status{$in{'dev'}}{name}, \%smart_cache);
 $label = '-' if (!defined($label) || $label eq '');
 
 print ui_columns_start([ "Virtual Device", "Device Path", "Label", "State", "Read", "Write", "Cksum" ]);
-print ui_columns_row([h($status{$in{'dev'}}{name}), h($disk), h($label), h($status{$in{'dev'}}{state}), h($status{$in{'dev'}}{read}), h($status{$in{'dev'}}{write}), h($status{$in{'dev'}}{cksum})]);
+print ui_columns_row([h($status{$in{'dev'}}{name}), h($disk), h($label), status_badge($status{$in{'dev'}}{state}), ui_error_count($status{$in{'dev'}}{read}), ui_error_count($status{$in{'dev'}}{write}), ui_error_count($status{$in{'dev'}}{cksum})]);
 print ui_columns_end();
 if ($disk ne '-') {
 	print ui_columns_start(['Model', 'Serial', 'Capacity', 'Temperature', 'SMART']);
 	print ui_columns_row([h($model), h($serial), h($size), ui_disk_temperature($temp), get_smart_status($disk, \%smart_cache)]);
 	print ui_columns_end();
+    print physical_details($status{$in{dev}}{name});
+    if ($^O eq 'freebsd') {
+        require './growth.pl';
+        growth_view($in{pool},$status{$in{dev}}{name});
+    }
 }
 
 $parent = $status{$in{'dev'}}{parent};
@@ -34,7 +41,7 @@ if ($status{$in{'dev'}}{parent} =~ 'pool')
 {
 } else {
 	print ui_columns_start([ "Parent", "State", "Read", "Write", "Cksum" ]);
-	print ui_columns_row(["<a href='config-vdev.cgi?pool=".u($in{'pool'})."&dev=$parent&expected=".u($status{$parent}{name})."'>".h($status{$parent}{name})."</a>", h($status{$parent}{state}), h($status{$parent}{read}), h($status{$parent}{write}), h($status{$parent}{cksum})]);
+	print ui_columns_row(["<a href='config-vdev.cgi?pool=".u($in{'pool'})."&dev=$parent&expected=".u($status{$parent}{name})."'>".h($status{$parent}{name})."</a>", status_badge($status{$parent}{state}), ui_error_count($status{$parent}{read}), ui_error_count($status{$parent}{write}), ui_error_count($status{$parent}{cksum})]);
 	print ui_columns_end();
 }
 ui_zpool_list($in{'pool'}, undef, $output);

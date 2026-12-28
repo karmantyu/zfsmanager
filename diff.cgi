@@ -5,7 +5,7 @@ ReadParse();
 use Data::Dumper;
 
 if (!$in{'snap'} || !is_valid_zfs_name($in{'snap'}) || index($in{'snap'}, '@') == -1) {
-	error($text{'error_invalid_snap'} || "Invalid snapshot name");
+	zfs_error($text{'error_invalid_snap'} || "Invalid snapshot name");
 }
 
 ui_print_header(undef, $text{'diff_title'}, "", undef, 1, 1);
@@ -25,7 +25,7 @@ if (@array) {
 	}
 	print ui_columns_end();
 } else {
-	print "<br />No differences found.<br />";
+	print result_box('info','No differences found.');
 }
 
 ui_print_footer("status.cgi?snap=".u($in{'snap'}), h($in{'snap'}));

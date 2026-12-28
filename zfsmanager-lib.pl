@@ -6,6 +6,9 @@ init_config();
 foreign_require("mount", "mount-lib.pl");
 my %access = &get_module_acl();
 
+require './storage.pl';
+require './media.pl';
+
 sub h {
 	my ($s) = @_;
 	$s = '' if !defined $s;
@@ -107,10 +110,10 @@ sub require_post_csrf
 	my ($label) = @_;
 	$label ||= 'Invalid request';
 	if (!is_post_request()) {
-		error($label.": POST request required");
+		zfs_error($label.": POST request required");
 	}
 	if (!verify_csrf_token($in{'csrf_token'})) {
-		error($label.": invalid CSRF token");
+		zfs_error($label.": invalid CSRF token");
 	}
 }
 
@@ -125,7 +128,7 @@ sub ui_post_action_link
 	my $confirm_attr = '';
 	if (defined $confirm_text && $confirm_text ne '') {
 		my $msg = js_escape($confirm_text);
-		$confirm_attr = " onclick=\\\"return confirm('".$msg."');\\\"";
+		$confirm_attr = ' onclick="'.h("return confirm('$msg');").'"';
 	}
 	my $rv = "<form id='".h($id)."' action='".h($script)."' method='post' style='display:inline; margin:0; padding:0;'>";
 	foreach my $k (sort keys %{$params}) {
@@ -199,7 +202,7 @@ sub require_acl_permission
 	my ($flag, $label) = @_;
 	return if has_acl_permission($flag);
 	$label ||= 'Permission denied';
-	error($label);
+	zfs_error($label);
 }
 
 sub _parse_zfs_list_args {
@@ -304,6 +307,75 @@ if ($^O eq 'freebsd') {
 return @missing;
 }
 
+sub acl_write {
+    my ($cmd) = @_;
+    my $out = backquote_command("$cmd 2>&1");
+    return $? || !defined $out ? ($out || 'setfacl failed') : undef;
+}
+
+sub apply_acl_inheritance {
+    my ($dataset, $skipped) = @_;
+    local $ENV{LC_ALL} = 'C';
+    my $ds = shell_quote($dataset);
+    my $props = backquote_command("zfs get -H -o property,value acltype,canmount,mounted,mountpoint $ds 2>&1");
+    return $text{acl_probe}.' '.($props // '') if $? || !defined $props;
+    my %values = $props =~ /^(acltype|canmount|mounted|mountpoint)\t([^\r\n]+)\r?$/mg;
+    return $text{acl_probe} unless keys(%values) == 4;
+    # A stale form may still request :fd on a deliberately unmounted child.
+    # Never mount it or change the directory underneath its mount point.
+    my $mp = $values{mountpoint};
+    if ($skipped && ($mp =~ /\A(?:none|legacy)\z/
+            || $values{canmount} =~ /\A(?:off|noauto)\z/
+            || $values{acltype} =~ /\A(?:off|posix|posixacl)\z/)) {
+        $$skipped = 1;
+        return undef;
+    }
+    return $text{acl_type} unless ($values{acltype} // '') eq 'nfsv4';
+    return $text{acl_mount} unless $values{canmount} eq 'on'
+        && $values{mounted} eq 'yes' && $mp =~ m{\A/[^\r\n]+\z};
+    return $text{ds_acl_missing} unless has_command('getfacl') && has_command('setfacl');
+    my $mounts = backquote_command('zfs mount 2>&1');
+    return $text{acl_mount} unless !$? && defined $mounts && $mounts =~ /^\Q$dataset\E\h+\Q$mp\E\h*$/m;
+    my $path = shell_quote($mp);
+    my $acl = backquote_command("getfacl $path 2>&1");
+    return $text{acl_read}.' '.($acl // '') if $? || !defined $acl;
+    my %base;
+    for (split /\n/,$acl) {
+        next if /^\s*(?:#|$)/;
+        my ($who,$perms,$flags) = /^\s*((?:owner|group|everyone)@):([a-zA-Z-]+):([-fd]*):allow\s*$/;
+        return $text{acl_complex} unless $who && !$base{$who};
+        $base{$who} = [$perms,$flags];
+    }
+    return $text{acl_complex} unless keys(%base) == 3;
+    my @changes;
+    for my $who (qw(owner@ group@ everyone@)) {
+        my ($perms,$flags) = @{$base{$who}};
+        next if $flags =~ /f/ && $flags =~ /d/;
+        push @changes,join(':',$who,$perms,'fd','allow');
+    }
+    return undef unless @changes;
+    my $cmd = 'setfacl -m '.shell_quote(join(',',@changes))." $path";
+    my $err = acl_write($cmd);
+    return defined $err ? "$text{acl_set} $err" : undef;
+}
+
+
+sub finish_inheritance {
+    my ($dataset) = @_;
+    return unless $in{add_inherit};
+    if ($^O eq 'freebsd') {
+        my $skipped;
+        my $err = apply_acl_inheritance($dataset, \$skipped);
+        print result_box('info',$text{acl_skipped}) if $skipped;
+        print result_box('danger',"$text{acl_partial} $err") if defined $err;
+        audit_change('inherit', $dataset, defined $err ? 'failed' : $skipped ? 'skipped' : 'ok');
+    } else {
+        my @missing = acl_inherit_missing_tools();
+        if (@missing) { print result_box('warning',join(', ', @missing).' missing'); return }
+        ui_cmd($dataset, acl_inherit_flags_cmd($dataset));
+    }
+}
+
 sub acl_inherit_flags_cmd
 {
 my ($dataset) = @_;
@@ -313,16 +385,6 @@ my $cmd = 'acltype=$(zfs get -H -o value acltype ' . $q_dataset . ' 2>/dev/null)
           'mp=$(zfs get -H -o value mountpoint ' . $q_dataset . ' 2>/dev/null); '.
           'if [ "$acltype" = "nfsv4" ] && [ -n "$mp" ] && '.
           '[ "$mp" != "-" ] && [ "$mp" != "none" ]; then ';
-if ($^O eq 'freebsd') {
-	$cmd .= 'if command -v getfacl >/dev/null 2>&1 && command -v setfacl >/dev/null 2>&1; then '.
-	        'po=$(getfacl "$mp" 2>/dev/null | awk -F: "/^[[:space:]]*owner@/{print \\$2; exit}"); '.
-	        'pg=$(getfacl "$mp" 2>/dev/null | awk -F: "/^[[:space:]]*group@/{print \\$2; exit}"); '.
-	        'pe=$(getfacl "$mp" 2>/dev/null | awk -F: "/^[[:space:]]*everyone@/{print \\$2; exit}"); '.
-	        'if [ -n "$po" ] && [ -n "$pg" ] && [ -n "$pe" ]; then '.
-	        'setfacl -m "owner@:$po:fd-----:allow" -m "group@:$pg:fd-----:allow" -m "everyone@:$pe:fd-----:allow" "$mp"; '.
-	        'fi; '.
-	        'fi; ';
-} else {
 	$cmd .= 'if command -v nfs4_getfacl >/dev/null 2>&1 && command -v nfs4_setfacl >/dev/null 2>&1; then '.
 	        'po=$(nfs4_getfacl "$mp" 2>/dev/null | awk -F: "/OWNER@/{print \\$4; exit}"); '.
 	        'pg=$(nfs4_getfacl "$mp" 2>/dev/null | awk -F: "/GROUP@/{print \\$4; exit}"); '.
@@ -331,7 +393,6 @@ if ($^O eq 'freebsd') {
 	        'nfs4_setfacl -a "A::OWNER@:$po:fd-----:allow" -a "A::GROUP@:$pg:fd-----:allow" -a "A::EVERYONE@:$pe:fd-----:allow" "$mp"; '.
 	        'fi; '.
 	        'fi; ';
-}
 $cmd .= "fi";
 return $cmd;
 }
@@ -381,13 +442,14 @@ my $cmd = "zpool list -H -o ".shell_quote($cols);
 if (defined $pool && $pool ne "") {
 	$cmd .= " ".shell_quote($pool);
 }
-$list=`$cmd`;
+my $list=`$cmd`;
+zfs_error($text{inventory_error}) if $? != 0;
 
 open my $fh, "<", \$list;
 while (my $line =<$fh>)
 {
     chomp ($line);
-	my @props = split(" ", $line);
+	my @props = split(/\t/, $line, -1);
         $ct = 1;
         foreach $prop (split(",", $config{'list_zpool'})) {
                 $hash{$props[0]}{$prop} = $props[$ct];
@@ -401,26 +463,29 @@ return %hash;
 sub list_zfs
 {
 #zfs list
-my ($zfs) = @_;
+my ($zfs, $properties) = @_;
+$properties //= $config{list_zfs};
 my %hash=();
-my $cols = "name,".$config{'list_zfs'};
+my $cols = "name,".$properties;
 my ($flags, $target) = _parse_zfs_list_args($zfs);
 my $cmd = "zfs list -H -o ".shell_quote($cols);
+# Keep snapshots off the dataset page even when listsnapshots=on.
+$cmd .= " -t filesystem,volume" if defined $target && $target !~ /\@/ && @$flags;
 if (@{$flags}) {
 	$cmd .= " ".join(" ", @{$flags});
 }
 if (defined $target && $target ne "") {
 	$cmd .= " ".shell_quote($target);
 }
-$list=`$cmd`;
-
+my $list=`$cmd`;
+zfs_error($text{inventory_error}) if $? != 0;
 open my $fh, "<", \$list;
 while (my $line =<$fh>)
 {
 	chomp ($line);
 	my @props = split(/\t/, $line, -1);
-	$ct = 1;
-	foreach $prop (split(",", $config{'list_zfs'})) { 
+	my $ct = 1;
+	foreach my $prop (split(",", $properties)) {
 		$hash{$props[0]}{$prop} = $props[$ct];
 		$ct++;
 	}
@@ -430,9 +495,9 @@ return %hash;
 
 sub list_snapshots
 {
-my ($snap) = @_;
+my ($snap,$properties) = @_;
 my %hash = ();
-my $cols = "name,".$config{'list_snap'};
+my $cols = "name,".($properties // $config{'list_snap'});
 my ($flags, $target) = _parse_zfs_list_args($snap);
 my $cmd = "zfs list -t snapshot -H -o ".shell_quote($cols)." -s creation";
 if (@{$flags}) {
@@ -442,6 +507,7 @@ if (defined $target && $target ne "") {
 	$cmd .= " ".shell_quote($target);
 }
 $list=`$cmd`;
+zfs_error($text{inventory_error}) if $? != 0;
 my $idx = 0;
 open my $fh, "<", \$list;
 while (my $line =<$fh>)
@@ -450,7 +516,7 @@ while (my $line =<$fh>)
     next if ($line eq '');
     my @props = split("\x09", $line);
     my $ct = 0;
-    foreach $prop (split(",", "name,".$config{'list_snap'})) {
+    foreach my $prop (split(",", $cols)) {
 	    $hash{sprintf("%05d", $idx)}{$prop} = $props[$ct];
             $ct++;
     }
@@ -459,47 +525,20 @@ while (my $line =<$fh>)
 return %hash;
 }
 
-sub get_alerts
-{
-my $alerts = `zpool status -x`;
-my %status = ();
-my $pool = ();
-if ($alerts =~ /all pools are healthy/)
-{
-	return $alerts;
-} else
-{
-	open my $fh, "<", \$alerts;
-	while (my $line =<$fh>)
-	{
-		chomp ($line);
-		$line =~ s/^\s*(.*?)\s*$/$1/;
-		my($key, $value) = split(/:/, $line);
-		$key =~ s/^\s*(.*?)\s*$/$1/;
-		$value =~ s/^\s*(.*?)\s*$/$1/;
-		if (($key =~ 'pool') && ($value))
-		{
-			$pool = $value;
-			$status = ( $value );
-		} elsif ((($key =~ 'state') || ($key =~ 'errors')) && ($value))
-		{
-			$status{$pool}{$key} = $value;
-		}
-	}
-	my $out = "<b>";
-	foreach $key (sort(keys %status))
-	{
-		%zstat = zpool_status($key);
-		my $key_html = h($key);
-		my $state_html = h($zstat{0}{state});
-		my $errors_html = h($zstat{0}{errors});
-		$out .= "pool \'".$key_html."\' is ".$state_html." with ".$errors_html."<br />";
-		if ($zstat{0}{status}) { $out .= "status: ".h($zstat{0}{status})."<br />"; }
-		$out .= "<br />";
-	}
-	$out .= "</b>";
-	return $out;
-}
+sub get_alerts {
+    my $alerts = `zpool status -x 2>&1`;
+    return result_box('danger',$alerts || $text{inventory_error}) if $?;
+    return result_box('success',$text{pool_ok} || $alerts) if $alerts =~ /all pools are healthy/;
+    my @messages;
+    for my $chunk (split /(?=^ *pool:)/m,$alerts) {
+        next unless $chunk =~ /^ *pool:\h+(\S+)/m;
+        my $pool = $1;
+        my %status = zpool_status($pool,$chunk);
+        my $s = $status{0};
+        push @messages, result_box(($s->{state} // '') eq 'ONLINE' ? 'warning' : 'danger',
+            join(' - ', grep { defined && length } ($pool,@$s{qw(state status errors)})));
+    }
+    return join('',@messages) || result_box('info',$alerts || $text{empty_pools});
 }
 
 sub pool_status_output
@@ -511,7 +550,7 @@ if (defined $pool && $pool ne "") {
 	$cmdline .= " ".shell_quote($pool);
 }
 my $output = `$cmdline 2>&1`;
-error(h($output || 'Unable to read pool status')) if $? != 0;
+zfs_error($output || 'Unable to read pool status') if $? != 0;
 return $output;
 }
 
@@ -705,10 +744,10 @@ my $cmdline = "zpool import";
 if ($dir) {
 	$cmdline .= " -d ".shell_quote($dir);
 }
-if (defined($destroyed)) {
+if ($destroyed) {
 	$cmdline .= " -D";
 }
- $cmdline =~ s/\s+/ /g;
+
  $cmdline =~ s/\s+$//;
 my ($exit, $timed_out, @out) = run_cmd_with_timeout($cmdline, 30);
 if ($timed_out) {
@@ -719,8 +758,9 @@ my $cmd = join("\n", @out);
  if ($cmd eq "") {
  	$zpool_imports_error = "zpool import returned no output.";
  }
-if ($exit != 0 && !$cmd) {
-	$zpool_imports_error = "zpool import failed.";
+if ($exit != 0) {
+    $zpool_imports_error = 'zpool import failed.';
+    return ();
 }
 $count = 0;
 my %current;
@@ -753,13 +793,15 @@ my ($snap, $parent) = @_;
 return () if (!defined $snap || $snap eq "");
 my $cmd = "zfs diff -FH ".shell_quote($snap);
 my $output = `$cmd 2>&1`;
-error(h($output || 'Unable to compare snapshot')) if $? != 0;
+zfs_error($output || 'Unable to compare snapshot') if $? != 0;
 return split("\n", $output);
 }
 
 
+our $pool_guid_map;
 sub list_disk_ids
 {
+    local $pool_guid_map;
 	my ($filter_boot, $filter_used) = @_;
 	# Default filter_boot to 1 (hide boot) if not specified, to match legacy behavior
 	$filter_boot = 1 if !defined $filter_boot;
@@ -772,7 +814,7 @@ sub list_disk_ids
 
 	# 2. Get a list of all block devices (disks and partitions) on the system.
 	my @all_devices;
-	my %parent_disks;
+	my (%parent_disks, %has_table);
 	my %class_info;
 	my %geom_partitions;
 
@@ -795,7 +837,7 @@ sub list_disk_ids
 			my $base = $row{'PKNAME'} || $name;
 			my $part_num = ($name =~ /(\d+)$/) ? $1 : undef;
 
-			my ($fmt, $usage, $role) = classify_partition_row(
+			my ($fmt, $usage, $role, $label_issue, $label) = classify_partition_row(
 				'base_device' => $base,
 				'part_name'   => $name,
 				'part_num'    => $part_num,
@@ -805,7 +847,11 @@ sub list_disk_ids
 				'size_human'      => $row{'SIZE'},
 				'zfs_devices'     => $zfs_devices
 			);
+            if ($label_issue) {
+                $hash{blocked}{$dev_path} = $label_issue;
+            }
 			$class_info{$dev_path} = {
+                label => $label,
 				format => $fmt,
 				usage => $usage,
 				role => $role
@@ -816,10 +862,12 @@ sub list_disk_ids
 		# For FreeBSD, use sysctl to get disks, and gpart to get partitions.
 		my @disks = split(' ', `sysctl -n kern.disks 2>/dev/null`);
 		foreach my $disk (@disks) {
+            next if $disk =~ /^(?:a?cd)\d+$/; # Optical drives are not pool disks.
 			push @all_devices, "/dev/$disk";
 			$parent_disks{"/dev/$disk"} = 1;
 
 			my $ds = get_disk_structure($disk);
+            $has_table{"/dev/$disk"} = 1 if $ds->{scheme} || keys %{$ds->{partitions}};
 			if ($ds && $ds->{'entries'}) {
 				foreach my $entry (@{$ds->{'entries'}}) {
 					next unless $entry->{'type'} eq 'partition';
@@ -834,9 +882,8 @@ sub list_disk_ids
 						$p_name = $disk . $sep . $idx;
 					}
 					my $dev_path = "/dev/$p_name";
-					push @all_devices, $dev_path;
 
-					my ($fmt, $usage, $role) = classify_partition_row(
+					my ($fmt, $usage, $role, $label_issue, $label) = classify_partition_row(
 						'base_device' => $disk,
 						'scheme' => $ds->{'scheme'},
 						'part_num' => $idx,
@@ -848,7 +895,23 @@ sub list_disk_ids
 						'size_human' => $entry->{'size_human'},
 						'zfs_devices' => $zfs_devices
 					);
+					if ($label_issue) {
+						$hash{blocked}{$dev_path} = $label_issue;
+						next;
+					}
+					if (!$label && ($entry->{part_type} // '') eq 'freebsd-zfs' && $usage eq ($text{part_nouse} || 'Unused')) {
+						my $p = verified_zfs_partition($ds,$disk,$idx);
+						my $reason = !$p || ($p->{mode} // '') ne 'r0w0e0'
+							? $text{media_busy}
+							: freebsd_conflict($dev_path,$p->{sectorsize},$p->{mediasize});
+						if (length $reason) {
+							$hash{blocked}{$dev_path} = $reason;
+							next;
+						}
+					}
+					push @all_devices, $dev_path;
 					$class_info{$dev_path} = {
+                        label => $label,
 						format => $fmt,
 						usage => $usage,
 						role => $role
@@ -904,65 +967,61 @@ sub list_disk_ids
 	}
 
 	# 4. Build the final list for the UI.
-	foreach my $device (sort @all_devices) {
+	my %device_smart;
+	foreach my $device (sort { disk_sort_key($a) cmp disk_sort_key($b) } @all_devices) {
 		# Skip parent disks that have partitions - only show partitions
-		next if $parents_with_partitions{$device};
+		next if $parents_with_partitions{$device} || $has_table{$device} || ($hash{blocked} && exists $hash{blocked}{$device});
 		my $canonical_device = -e $device ? abs_path($device) : $device;
 		my $display_device = $by_id_map{$canonical_device} || $device;
-		my ($model, $serial, undef, $size) = get_disk_details($device);
-		my $desc = "";
-		if ($model ne "-" || $serial ne "-") {
-			$desc = " ($size) ($model, $serial)";
-		}
-
-		my $display_text = "$display_device$desc";
-		my $display_html = h($display_text);
-		my $html_label = $display_html;
-
-		if (my $info = $class_info{$device}) {
-			if ($filter_boot && $info->{'role'} =~ /Boot/i) {
+		if ($^O eq 'freebsd' && $parent_disks{$device} && !_find_in_zfs($zfs_devices,$device)) {
+			my $g = geom_disk($device);
+			my $reason = $text{media_busy};
+			if ($g && ($g->{mode} // '') eq 'r0w0e0') {
+				my $labels = zdb_label_info($device);
+                if ($labels && $labels->{guid}) {
+                    my (undef,$usage,undef,$issue,$label) = classify_zfs_label($labels,undef);
+                    $class_info{$device} = {usage=>$usage,label=>$label};
+                    $reason = $issue // '';
+                } else {
+                    $reason = $labels && $labels->{empty} ? freebsd_conflict($device) : $text{media_labels};
+                }
+			}
+			if (length $reason) {
+				$hash{blocked}{$device} = $reason;
 				next;
 			}
-
-			my $is_used = 0;
-			my $usage_txt = $info->{'usage'} || '';
-			if ($usage_txt =~ /In ZFS pool/i) { $is_used = 1; }
-			elsif ($usage_txt =~ /ZFS label .*inactive/i) { $is_used = 0; }
-			elsif ($usage_txt =~ /Unused|No usage/i) { $is_used = 0; }
-			elsif ($info->{'format'} eq 'Swap') { $is_used = 1; }
-			elsif ($geom_partitions{$device}) { $is_used = 1; }
-			elsif ($usage_txt ne '') { $is_used = 1; }
-
-			if ($filter_used && $is_used) { next; }
-
-			if ($is_used && $usage_txt ne '') {
-				$html_label = "<span style='color:red;'>$display_html [" . h($info->{'usage'}) . "]</span>";
-			} elsif ($info->{'format'} eq 'Swap') {
-				$html_label = "<span style='color:red;'>$display_html [SWAP]</span>";
-			} elsif ($geom_partitions{$device}) {
-				$html_label = "<span style='color:red;'>$display_html [GEOM]</span>";
-			} else {
-				if ($info->{'usage'}) {
-					if ($info->{'usage'} =~ /Unused|No usage/i) {
-						$html_label .= " [Available]";
-					} else {
-						$html_label .= " [" . h($info->{'usage'}) . "]";
-					}
-				}
-			}
-		} else {
-			# Fallback (Linux or unclassified)
-			my $zfs_info = _find_in_zfs($zfs_devices, $device, $canonical_device);
-			if ($filter_used && ($zfs_info || $geom_partitions{$device})) { next; }
-
-			if ($zfs_info) {
-				$html_label = "<span style='color:red;'>$display_html [" . h($zfs_info->{'pool'}) . "]</span>";
-			} elsif ($geom_partitions{$device}) {
-				$html_label = "<span style='color:red;'>$display_html [GEOM]</span>";
-			}
 		}
-
-		$hash{'byid'}{$html_label} = $display_device;
+        # Visibility is independent of eligibility. Never mix diagnostic rows
+        # with candidate values, even when both filters are switched off.
+        my $info = $class_info{$device} || {};
+        if (my $label = $info->{label}) {
+            # An exported pool can still contain all its data. Show its identity
+            # even with the used-device filter on, but never offer it as a target.
+            my ($model,$serial,undef,$size) = get_disk_details($device,\%device_smart);
+            push @{$hash{labelled}}, [$display_device,$size,$model,$serial,
+                $label->{name} || $text{disk_unknown},$label->{guid}];
+            next;
+        }
+        my $boot = ($info->{role} // '') eq ($text{disk_boot_role} || 'Booting system');
+        my $usage = $info->{usage} // '';
+        $usage = '' if $usage eq ($text{part_nouse} || 'Unused');
+        $usage ||= $text{disk_swap} || 'Swap device' if ($info->{format} // '') eq 'Swap';
+        $usage ||= 'GEOM' if $geom_partitions{$device};
+        if (!$usage) {
+            my $zfs = _find_in_zfs($zfs_devices,$device,$canonical_device);
+            $usage = ($text{disk_inzfs} || 'In ZFS pool').' '.$zfs->{pool} if $zfs;
+        }
+        next if $boot ? $filter_boot : ($usage && $filter_used);
+        my ($model,$serial,undef,$size) = get_disk_details($device,\%device_smart);
+        if ($usage || $boot) {
+            push @{$hash{in_use}}, [$display_device,$size,$model,$serial,$usage];
+            next;
+        }
+        # ui_select escapes the option text. Supply plain text exactly once.
+        my $label = $display_device;
+        $label .= " ($size)" if length($size // '') && $size ne '-';
+        $label .= " ($model, $serial)" if $model ne '-' || $serial ne '-';
+        $hash{byid}{$label} = $display_device;
 	}
 	return \%hash;
 }
@@ -1140,34 +1199,57 @@ if (index($filesystem, '@') != -1) { (undef, $parent{'snapshot'}) = split(/@/, $
 return %parent;
 }
 
+sub pool_extra_properties {
+    return grep { !/^(?:size|alloc|free|health)$/ } split /,/, $config{list_zpool};
+}
+
+sub pool_space_cells {
+    my ($pool,$root,$bytes) = @_;
+    my @raw = map { h($_ // '-') } @$pool{qw(size alloc free)};
+    return @raw unless $root && defined $root->{used} && defined $root->{avail}
+        && $root->{used} ne '-' && $root->{avail} ne '-';
+    my ($used,$avail) = @$root{qw(used avail)};
+    my @values = $bytes ? (to_iec($used+$avail),to_iec($used),to_iec($avail))
+                        : (to_iec(from_iec($used) + from_iec($avail)), $used, $avail);
+    return map { h($values[$_])."<br><small>($raw[$_])</small>" } 0..2;
+}
+
 sub ui_zpool_list
 {
 my ($pool, $action, $output, $datasets)=@_;
 my %zpool_info = list_zpools($pool);
-my %zfs_info   = $datasets ? %$datasets : list_zfs($pool);
+my %zfs_info;
+if ($datasets) {
+    %zfs_info = %$datasets;
+} elsif (keys %zpool_info) {
+    # Query only the pool roots, never every descendant on the Pools tab.
+    my $roots = join ' ', map { shell_quote($_) } sort keys %zpool_info;
+    my $out = backquote_command("zfs list -H -t filesystem -o name,used,avail $roots 2>&1",1);
+    if ($? || !defined $out) {
+        print result_box('danger',$text{inventory_error});
+    } else {
+        for my $line (split /\n/,$out) {
+            my ($name,$used,$avail) = split /\t/,$line;
+            $zfs_info{$name} = {used=>$used,avail=>$avail} if defined $avail && exists $zpool_info{$name};
+        }
+    }
+}
 my %pool_details = get_pool_details($output);
 
 if ($action eq undef) { $action = "status.cgi?pool="; }
 
 # Define the new column headers
-my @headers = ("Pool Name", "Size", "Allocated", "Free");
+my @headers = ($text{pool_name} || 'Pool Name', $text{pool_size} || 'Size',
+    $text{pool_alloc} || 'Allocated', $text{pool_free} || 'Free');
 # Add other configured columns, but exclude the ones we are overriding
-my @other_props = grep { $_ ne 'size' && $_ ne 'alloc' && $_ ne 'free' && $_ ne 'health' } split(/,/, $config{list_zpool});
+my @other_props = pool_extra_properties();
 push(@headers, @other_props);
 print ui_columns_start(\@headers);
 
-foreach my $key (sort(keys %zfs_info))
+foreach my $key (sort(keys %zpool_info))
 {
-    next if !$zpool_info{$key}; # Skip if zpool data doesn't exist for this zfs entry
 
-    # New logic for size, alloc, and free
-    # Use native Perl functions to avoid external dependencies on bc/numfmt
-    my $zfs_used_bytes = from_iec($zfs_info{$key}{'used'});
-    my $zfs_avail_bytes = from_iec($zfs_info{$key}{'avail'});
-    my $size_val = h(to_iec($zfs_used_bytes + $zfs_avail_bytes))."<br><small>(" . h($zpool_info{$key}{'size'}) . ")</small>";
-    my $alloc_val = h($zfs_info{$key}{'used'})."<br><small>(" . h($zpool_info{$key}{'alloc'}) . ")</small>";
-    my $free_val  = h($zfs_info{$key}{'avail'})."<br><small>(" . h($zpool_info{$key}{'free'}) . ")</small>";
-    
+    my @space = pool_space_cells($zpool_info{$key},$zfs_info{$key});
     my $details = $pool_details{$key};
     my $health = $details->{health} || 'UNKNOWN';
     my $raid = $details->{raid} || 'BASIC';
@@ -1176,9 +1258,9 @@ foreach my $key (sort(keys %zfs_info))
     if ($pool_href !~ /(?:^|[?&])xnavigation=/) {
         $pool_href .= ($pool_href =~ /\?/) ? '&xnavigation=1' : '?xnavigation=1';
     }
-    my $pool_col = "<a href='".$pool_href."'>".h($key)."</a><br><small>".h($raid)."-".h($health)."</small>";
+    my $pool_col = "<a href='".$pool_href."'>".h($key)."</a><br><small>".h($raid)."-".status_badge($health)."</small>";
 
-    my @vals = ($pool_col, $size_val, $alloc_val, $free_val);
+    my @vals = ($pool_col, @space);
     # Add the other properties from zpool list
     foreach my $prop (@other_props) {
         push(@vals, h($zpool_info{$key}{$prop}));
@@ -1191,22 +1273,23 @@ print ui_columns_end();
 
 sub ui_zfs_list
 {
-my ($zfs, $action, $exclude, $datasets)=@_;
-my %zfs = $datasets ? %$datasets : list_zfs($zfs);
+my ($zfs, $action, $exclude, $datasets, $properties)=@_;
+$properties //= $config{list_zfs};
+my %zfs = $datasets ? %$datasets : list_zfs($zfs,$properties);
 if (scalar(keys %zfs) == 0 || (scalar(keys %zfs) == 1 && $exclude && exists($zfs{$exclude}))) {
 	# Do not print the table if there is nothing to show (except the excluded parent)
 	return;
 }
 if ($action eq undef) { $action = "status.cgi?zfs="; }
-@props = split(/,/, $config{list_zfs});
-print ui_columns_start([ "file system", @props ]);
+my @props = split(/,/, $properties);
+print ui_columns_start([ $text{dataset_name} || "Dataset", @props ]);
 foreach $key (sort(keys %zfs)) 
 {
 	next if ($exclude && $key eq $exclude);
 	@vals = ();
 	foreach $prop (@props) {
 		my $val = $zfs{$key}{$prop};
-		if ($prop eq 'mountpoint' && $val) {
+		if ($prop eq 'mountpoint' && defined $val && $val =~ m{^/}) {
 			$val = "<a href='../filemin/index.cgi?path=".u($val)."&xnavigation=1'>".h($val)."</a>";
 		} else {
 			$val = h($val);
@@ -1304,11 +1387,16 @@ sub ui_properties_columns
 
 sub ui_list_snapshots
 {
-my ($zfs, $admin) = @_;
+my ($zfs, $admin, $properties, $rows) = @_;
+$properties //= $config{list_snap};
 my $is_admin = (defined($admin) && $admin =~ /1/) ? 1 : 0;
 my $can_admin = ($is_admin && has_acl_permission('usnap_destroy')) ? 1 : 0;
-%snapshot = list_snapshots($zfs);
-@props = split(/,/, $config{list_snap});
+$rows //= { list_snapshots($zfs,$properties) };
+if (!keys %$rows) {
+    print result_box('info',$text{empty_snaps}) if $zfs && $zfs =~ /^-r /;
+    return;
+}
+my @props = split(/,/, $properties);
 if ($can_admin) {
 	print ui_form_start('cmd.cgi', 'post');
 	print ui_csrf_hidden();
@@ -1316,11 +1404,10 @@ if ($can_admin) {
 	}
 print ui_columns_start([ "snapshot", @props ]);
 my $num = 0;
-foreach $key (sort(keys %snapshot))
+foreach my $key (sort { $a <=> $b } keys %$rows)
 {
-	@vals = ();
-	foreach $prop (@props) { push (@vals, h($snapshot{$key}{$prop})); }
-	my $snap_name = $snapshot{$key}{name};
+	my @vals = map { h($rows->{$key}{$_}) } @props;
+	my $snap_name = $rows->{$key}{name};
 	my $snap_link = "<a href='status.cgi?snap=".u($snap_name)."&xnavigation=1'>".h($snap_name)."</a>";
 	if ($can_admin) {
 		print ui_columns_row([ui_checkbox("select", $snap_name.";", $snap_link), @vals ]);
@@ -1336,26 +1423,82 @@ if ($can_admin) { print ui_form_end(); }
 
 }
 
+sub can_create_snapshot {
+    return $config{snap_properties} eq '1' && has_acl_permission('uzfs_properties');
+}
+
+sub snapshot_source_valid {
+    my ($name,$pool) = @_;
+    return 0 unless defined $name && $name =~ m{\A[A-Za-z][A-Za-z0-9._-]*(?:/[A-Za-z0-9._:-]+)*\z};
+    return !defined($pool) || $name eq $pool || index($name,"$pool/") == 0;
+}
+
 sub ui_create_snapshot
 {
 my ($zfs) = @_;
-return '' unless $config{'snap_properties'} eq '1' && has_acl_permission('uzfs_properties');
-$rv = ui_form_start('cmd.cgi', 'post')."\n";
+return '' unless can_create_snapshot() && snapshot_source_valid($zfs);
+my $rv = ui_form_start('cmd.cgi', 'post')."\n";
 $rv .= ui_csrf_hidden()."\n";
-$rv .= "Create new snapshot based on filesystem: ".h($zfs)."<br />\n";
+$rv .= h($text{dataset_name}).": ".h($zfs)."<br />\n";
 my $date = strftime "zfs_manager_%Y-%m-%d-%H%M", localtime;
 $rv .= h($zfs)."@ ".ui_textbox('snap', $date, 28)."\n";
-$rv .= ui_hidden('zfs', $zfs)."\n";
+my ($pool) = split m{/},$zfs,2;
+$rv .= ui_hidden('pool',$pool).ui_hidden('zfs', $zfs)."\n";
 $rv .= ui_hidden('cmd', "snapshot")."\n";
-$rv .= ui_submit("Create");
+$rv .= ui_submit($text{snapshot_create});
 $rv .= ui_form_end();
 return $rv;
+}
+
+sub audit_change {
+    my ($action, $target, $result) = @_;
+    return unless defined &webmin_log;
+    webmin_log($action, 'zfs', $target, {result => $result});
+}
+
+# Webmin handles the error page, back link and request termination.
+# Only add presentation markup for web requests, never for CLI exceptions.
+sub zfs_error {
+    my ($message) = @_;
+    return error($ENV{REQUEST_METHOD} && !$main::error_must_die
+        ? result_box('danger',$message) : $message);
+}
+
+sub feedback_style {
+    my ($level) = @_;
+    my %colors = (success=>'#d9f3e2',danger=>'#fbe1e3',warning=>'#fff0c7',info=>'#e0efff');
+    return "background-color:$colors{$level};color:#19232f";
+}
+
+sub ui_error_count {
+    my ($count) = @_;
+    return status_badge($count,'danger') if defined $count && $count =~ /^[1-9]/;
+    return h($count);
+}
+
+sub status_badge {
+    my ($value,$level) = @_;
+    return '' unless defined $value && length $value;
+    $level ||= $value =~ /^(?:ONLINE|AVAIL|OK|PASSED)$/i ? 'success' :
+               $value =~ /^(?:FAILED|FAULTED|DEGRADED|UNAVAIL|OFFLINE|REMOVED|CRITICAL|SUSPENDED|ERROR)$/i ? 'danger' :
+               $value =~ /^(?:INUSE|ACTIVE|IN PROGRESS)$/i ? 'info' : 'warning';
+    return "<span class='zm-$level' style='".feedback_style($level).
+           ";padding:2px 5px;border-radius:4px'>".h($value)."</span>";
+}
+
+# Use Webmin's theme alerts, including in Authentic. Escape command output once.
+sub result_box {
+    my ($level,$message) = @_;
+    my $style = feedback_style($level).";padding:.75em 1em;margin:.6em 0;white-space:pre-wrap;overflow-wrap:anywhere";
+    my $safe = h($message);
+    my $box = defined(&ui_alert_box) ? ui_alert_box($safe,$level,$style,0,'') : '';
+    return $box || "<div class='alert alert-$level' style='$style'>$safe</div>";
 }
 
 sub ui_cmd
 {
 my ($message, $cmd, $timeout) = @_;
-return error("No command configured") unless defined $cmd && length $cmd;
+return zfs_error("No command configured") unless defined $cmd && length $cmd;
 my $msg_html = h($message);
 my $cmd_html = h($cmd);
 print "$text{'cmd_'.$in{'cmd'}} $msg_html $text{'cmd_with'}<br />\n";
@@ -1368,7 +1511,7 @@ if (!$in{'confirm'}) {
 		print ui_hidden($key, $in{$key});
 	}
 	print ui_hidden('confirm', 'yes');
-	print "<h3>Would you like to continue?</h3>\n";
+	print result_box('warning','Would you like to continue?');
 	print ui_submit("yes")."<br />";
 	print ui_form_end();
 	print "<br />";
@@ -1384,19 +1527,21 @@ if (!$in{'confirm'}) {
 		@result = (`$cmd 2>&1`);
 		$exit = $?;
 	}
-	if ($timed_out) {
-		print "<b>error: </b>Command timed out after ${timeout}s.<br />\n";
-		foreach $key (@result) { print h($key)."<br />\n"; }
-	} elsif ($exit == 0) {
-		foreach my $line (@result) { print h($line)."<br />\n"; }
-		print "Success! <br />\n";
-		$success = 1;
-	} else	{
-		my $err = $result[0] || "Command failed.";
-		print "<b>error: </b>".h($err)."<br />\n";
-		foreach $key (@result[1..$#result]) { print h($key)."<br />\n"; }
-	}
-	print "<br />";
+    chomp @result;
+    if ($timed_out) {
+        print result_box('danger',join("\n","Command timed out after $timeout seconds.",@result));
+    } elsif ($exit == 0) {
+        $success = 1;
+        # These actions verify their result separately before announcing success.
+        if (($in{cmd} // '') =~ /^(?:createzpool|import|expand)$/) {
+            print '<pre>'.h(join("\n",@result)).'</pre>' if @result;
+        } else {
+            print result_box('success',join("\n",$text{cmd_success} || 'Success!',@result));
+        }
+    } else {
+        print result_box('danger',join("\n", $text{cmd_error} || 'Command failed.',@result));
+    }
+	audit_change($in{cmd}, $message, $timed_out ? 'timeout' : $success ? 'ok' : 'failed');
 	return $success;
 }
 }
@@ -1446,39 +1591,6 @@ my @lines = split(/\n/, $output);
 return ($exit, $timed_out, @lines);
 }
 
-sub ui_cmd_old
-{
-my ($message, $cmd) = @_;
-$rv = "Attempting to $message with command... <br />\n";
-$rv .= "<i># ".$cmd."</i><br /><br />\n";
-if (!$in{'confirm'}) {
-        $rv .= ui_form_start('cmd.cgi', 'post');
-        $rv .= ui_csrf_hidden();
-        foreach $key (keys %in) {
-                        next if ($key eq 'csrf_token');
-                        $rv .= ui_hidden($key, $in{$key});
-        }
-        $rv .= "<h3>Would you like to continue?</h3>\n";
-        $rv .= ui_submit("yes", "confirm", 0)."<br />";
-        $rv .= ui_form_end();
-} else {
-        @result = (`$cmd 2>&1`);
-        if (!$result[0])
-        {
-                $rv .= "Success! <br />\n";
-        } else  {
-        $rv .= "<b>error: </b>".$result[0]."<br />\n";
-        foreach $key (@result[1..@result]) {
-                $rv .= $key."<br />\n";
-        }
-        }
-}
-
-return $rv;
-}
-
-
-
 sub ui_popup_link
 #deprecated
 {
@@ -1513,6 +1625,12 @@ sub resolve_glabel
                 my $label = $1;
                 my $provider = $2;
                 $provider =~ s{^/dev/}{};
+                if (exists $glabel_cache{$label}) {
+                    my $old = $glabel_cache{$label};
+                    delete $glabel_reverse_cache{$old} if defined $old && ($glabel_reverse_cache{$old} // '') eq $label;
+                    $glabel_cache{$label} = undef;
+                    next;
+                }
                 $glabel_cache{$label} = $provider;
                 $glabel_reverse_cache{$provider} ||= $label;
                 my $provider_base = $provider;
@@ -1522,7 +1640,7 @@ sub resolve_glabel
         }
         $glabel_cached = 1;
     }
-    return $glabel_cache{$dev} || $dev;
+    return exists $glabel_cache{$dev} ? $glabel_cache{$dev} : $dev;
 }
 
 sub is_vdev_group {
@@ -1534,6 +1652,7 @@ sub disk_paths {
     my ($dev) = @_;
     return unless defined $dev && length $dev && !is_vdev_group($dev);
     my $path = resolve_glabel($dev);
+    return unless defined $path;
     $path = "/dev/$path" unless $path =~ m{^/};
     return unless $path =~ m{^/dev/};
     if ($^O eq 'linux') {
@@ -1614,7 +1733,7 @@ elsif ($^O eq 'freebsd') {
             if ($ds && $ds->{'entries'}) {
                 foreach my $entry (@{$ds->{'entries'}}) {
                     next unless ($entry->{'type'} eq 'partition' && $entry->{'index'} == $idx);
-                    if ($entry->{'label'} && $entry->{'label'} ne '(null)') {
+                    if (defined $entry->{'label'} && length $entry->{'label'} && $entry->{'label'} ne '(null)') {
                         $label = $entry->{'label'};
                     }
                     last;
@@ -1637,8 +1756,33 @@ return $label;
 sub disk_smart_output {
     my ($disk, $cache) = @_;
     return $cache->{$disk} if exists $cache->{$disk};
-    my $cmd = "smartctl -i -A -H ".shell_quote($disk)." 2>/dev/null";
-    return $cache->{$disk} = `$cmd`;
+    local $ENV{LC_ALL} = 'C';
+    my $reason = 'unavailable';
+    my $out = '';
+    for my $type ('','sat,auto','sat','scsi') {
+        my $cmd = 'smartctl -i -A -H '.($type ? "-d $type " : '').shell_quote($disk).' 2>&1';
+        $out = `$cmd`;
+        my $rc = $?;
+        my $bits = $rc >> 8;
+        last if $rc < 0 || ($rc & 127) || (($bits == 126 || $bits == 127) && $out !~ /^smartctl /m);
+        # Health and error-log bits do not necessarily mean the probe failed.
+        if ($rc >= 0 && !($rc & 127) && (($bits & 8) || $out =~ /(?:test result|Health Status):\s+FAILED/i)) {
+            return $cache->{$disk} = "$out\nSMART Health Status: FAILED\n";
+        }
+        if ($out =~ /Unknown USB bridge|specify device type|Read Device Identity failed|unsupported scsi opcode/i) {
+            $reason = 'bridge';
+            next;
+        }
+        if ($out =~ /Device does not support SMART|SMART support is:\s*Unavailable|mandatory SMART command failed/i) {
+            $reason = 'unsupported';
+            last;
+        }
+        if ($rc >= 0 && !($rc & 127) && !($bits & 7) && length $out) {
+            return $cache->{$disk} = $out;
+        }
+        last;
+    }
+    return $cache->{$disk} = "Probe: $reason\n$out";
 }
 
 sub smart_temperature {
@@ -1652,6 +1796,7 @@ sub smart_temperature {
 
 sub smart_health {
     my ($out) = @_;
+    return 'Unknown' if $out =~ /^Probe:/;
     return 'FAILED' if $out =~ /(?:test result|Health Status):\s+FAILED/i;
     return 'PASSED' if $out =~ /(?:test result|Health Status):\s+(?:PASSED|OK)\b/i;
     return 'Unknown';
@@ -1676,23 +1821,19 @@ sub smart_level {
 sub ui_disk_temperature {
     my ($temp) = @_;
     my $level = smart_level($temp, '');
-    return 'Unavailable' if $level eq 'UNKNOWN';
+    return status_badge('Unavailable','warning') if $level eq 'UNKNOWN';
     return h($temp) if $level eq 'OK';
-    my $color = $level eq 'CRITICAL' ? '#a31919' : '#884800';
-    return "<strong style='background:#fff3dc;color:$color;padding:2px 5px'>".h($temp)." $level</strong>";
+    return status_badge("$temp $level",$level eq 'CRITICAL' ? 'danger' : 'warning');
 }
 
 sub get_smart_status
 {
 my ($dev_path, $cache) = @_;
 return "" unless defined $dev_path && $dev_path ne '-' && -e $dev_path;
-my $health = smart_health(disk_smart_output($dev_path, $cache));
-if ($health eq 'PASSED') {
-    return "<font color='green'>PASSED</font>";
-} elsif ($health eq 'FAILED') {
-    return "<font color='red'>FAILED</font>";
-}
-return "Unknown";
+my $data = disk_smart_output($dev_path, $cache);
+my $health = smart_health($data);
+return status_badge($text{'probe_'.$1} || 'Unknown','warning') if $data =~ /^Probe: (\w+)/;
+return status_badge($health);
 }
 
 sub get_disk_details
@@ -1728,15 +1869,15 @@ if ($^O eq 'linux') {
     if ($smart =~ /Device Model:\s+(.*)/) { $model = $1; }
     elsif ($smart =~ /Model Number:\s+(.*)/) { $model = $1; }
     if ($smart =~ /Serial Number:\s+(.*)/) { $serial = $1; }
-    if ($model eq "-" && $serial eq "-") {
+    if ($model eq "-" || $serial eq "-") {
         # Fallback to diskinfo if smartctl fails
         my $diskinfo_cmd = "diskinfo -v ".shell_quote($parent_disk)." 2>/dev/null";
-        my $diskinfo = `$diskinfo_cmd`;
-        if ($diskinfo =~ /^\s+(.*?)\s+# Disk descr\./m) { $model = $1; }
-        if ($diskinfo =~ /^\s+(.*?)\s+# Disk ident\./m) { $serial = $1; }
+        my $diskinfo = display_probe($diskinfo_cmd);
+        if ($model eq '-' && $diskinfo =~ /^\s+(.*?)\s+# Disk descr\./m) { $model = $1; }
+        if ($serial eq '-' && $diskinfo =~ /^\s+(.*?)\s+# Disk ident\./m) { $serial = $1; }
     }
     my $diskinfo_cmd2 = "diskinfo -v ".shell_quote($dev_path)." 2>/dev/null";
-    my $diskinfo = `$diskinfo_cmd2`;
+    my $diskinfo = display_probe($diskinfo_cmd2);
     if ($diskinfo =~ /^\s+(\d+)\s+# mediasize in bytes/m) {
         $size = to_iec($1);
     }
@@ -1748,7 +1889,7 @@ $model ||= "-";
 $serial ||= "-";
 $temp ||= "-";
 $size ||= "-";
-$label ||= "-";
+$label = "-" unless defined $label && length $label;
 return ($model, $serial, $temp, $size, $label, $parent_disk);
 }
 
@@ -1779,11 +1920,25 @@ sub get_type_description {
     return $type_map{$type} || $type;
 }
 
+our $display_probes;
+sub display_probe {
+    my ($cmd) = @_;
+    return backquote_command($cmd) unless $display_probes;
+    if (exists $display_probes->{$cmd}) {
+        $? = 0;
+        return $display_probes->{$cmd};
+    }
+    my $out = backquote_command($cmd);
+    $display_probes->{$cmd} = $out if !$? && defined $out;
+    return $out;
+}
+
 sub get_disk_structure {
     my ($device) = @_;
     my $result = { 'entries' => [], 'partitions' => {} };
     my $cmd = "gpart show -l ".shell_quote($device)." 2>&1";
-    my $out = backquote_command($cmd);
+    my $out = display_probe($cmd);
+    my $show_ok = !$? && defined $out;
     if ($out =~ /=>\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+\(([^)]+)\)/) {
         my $start_block = $1;
         my $size_blocks = $2;
@@ -1802,7 +1957,7 @@ sub get_disk_structure {
             };
             next;
         }
-        if ($line =~ /^\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)(?:\s+\[[^\]]+\])?\s+\(([^)]+)\)/) {
+        if ($line =~ /^\s+(\d+)\s+(\d+)\s+(\d+)\s+(.+?)(?:\s+\[[^\]]+\])?\s+\(([^)]+)\)/) {
             push @{$result->{'entries'}}, {
                 'start'      => $1,
                 'size'       => $2,
@@ -1813,20 +1968,32 @@ sub get_disk_structure {
             };
         }
     }
-    my $list_out = backquote_command("gpart list ".shell_quote($device)." 2>&1");
+    my $list_out = display_probe("gpart list ".shell_quote($device)." 2>&1");
+    $result->{verified} = !$? && $show_ok && defined($list_out) &&
+        $list_out =~ /^Geom name:\h*\Q$device\E\h*$/m &&
+        $list_out =~ /^state:\h*OK\h*$/m && $list_out =~ /^modified:\h*false\h*$/m &&
+        $list_out =~ /^scheme:\h*GPT\h*$/m && $list_out =~ /^Providers:/m;
     my (%parts, $current_idx);
     foreach my $line (split(/\n/, $list_out)) {
+        last if $line =~ /^Consumers:/;
         if ($line =~ /^\s*(?:\d+\.\s*)?Name:\s*(\S+)/i) {
             my $name = $1;
             if ($name =~ /[ps](\d+)$/) {
                 $current_idx = int($1);
+                $result->{verified} = 0 if exists $parts{$current_idx};
                 $parts{$current_idx} ||= { name => $name };
             } else {
                 undef $current_idx;
             }
         }
-        elsif (defined $current_idx && $line =~ /^\s*label:\s*(\S+)/i) {
-            $parts{$current_idx}->{'label'} = $1;
+        elsif (defined $current_idx && $line =~ /^\s*attrib:\s*.*(?:bootme|bootonce|bootfailed|active)/i) {
+            $parts{$current_idx}{boot} = 1;
+        }
+        elsif (defined $current_idx && $line =~ /^\s*label:\s*(.*?)\s*$/i) {
+            $parts{$current_idx}->{'label'} = $1 eq '(null)' ? '' : $1;
+        }
+        elsif (defined $current_idx && $line =~ /^\s*(rawuuid|mode|sectorsize|mediasize):\s*(\S+)/i) {
+            $parts{$current_idx}{lc $1} = $2;
         }
         elsif (defined $current_idx && $line =~ /^\s*type:\s*(\S+)/i) {
             $parts{$current_idx}->{'type'} = $1;
@@ -1852,7 +2019,7 @@ sub get_disk_structure {
         next unless ($entry->{'type'} eq 'partition' && $entry->{'index'});
         my $idx = $entry->{'index'};
         if ($parts{$idx}) {
-            if ($parts{$idx}->{'label'} && $parts{$idx}->{'label'} ne '(null)') {
+            if (defined $parts{$idx}->{'label'}) {
                 $entry->{'label'} = $parts{$idx}->{'label'};
             }
             $entry->{'part_type'} = $parts{$idx}->{'type'} || $parts{$idx}->{'rawtype'} || $entry->{'part_type'};
@@ -2030,45 +2197,61 @@ sub _find_in_zfs {
     return undef;
 }
 
-our %_pool_guid_map;
-our $pool_guid_loaded = 0;
 sub imported_pools_by_guid {
-    if ($pool_guid_loaded) { return %_pool_guid_map; }
-    my $out = backquote_command("zpool list -H -o name,guid 2>/dev/null");
-    foreach my $line (split(/\n/, $out)) {
-        $line =~ s/^\s+|\s+$//g;
-        next if (!$line);
-        my ($name, $guid) = split(/\s+/, $line, 2);
-        next if (!$name || !$guid);
-        $guid =~ s/\s+//g;
-        $_pool_guid_map{$guid} = $name;
-        if ($guid =~ /^0x[0-9a-f]+$/i) {
-            eval {
-                require Math::BigInt;
-                my $bi = Math::BigInt->from_hex($guid);
-                $_pool_guid_map{$bi->bstr()} = $name if $bi;
-            };
+    return $pool_guid_map if defined $pool_guid_map;
+    my $out = backquote_command('zpool list -H -o name,guid 2>/dev/null');
+    # A failed enumeration cannot establish that a pool is absent.
+    $pool_guid_map = 0;
+    return 0 if $? || !defined $out;
+    my %map;
+    for my $line (split /\n/,$out) {
+        next unless $line =~ /\S/;
+        my ($name,$guid) = $line =~ /^\h*(\S+)\h+(\d+|0x[0-9a-f]+)\h*$/i;
+        return 0 unless defined $guid;
+        if ($guid =~ /^0x/i) {
+            require Math::BigInt;
+            $guid = Math::BigInt->from_hex($guid)->bstr();
         }
+        $map{$guid} = $name;
     }
-    $pool_guid_loaded = 1;
-    return %_pool_guid_map;
+    return $pool_guid_map = \%map;
 }
 
-
-our %_zdb_label_cache;
-sub zdb_label_info {
-    my ($dev) = @_;
-    return $zdb_label_cache{$dev} if (exists $zdb_label_cache{$dev});
-    my $out = backquote_command("zdb -l ".shell_quote($dev)." 2>/dev/null");
-    if ($out =~ /pool_guid:\s+(\d+)/) {
-        my $guid = $1;
-        my ($name) = $out =~ /name:\s+'([^']+)'/;
-        my $info = { guid => $guid, name => $name };
-        $zdb_label_cache{$dev} = $info;
-        return $info;
+# Return format, usage, role, diagnostic, and any label without confirmed
+# local membership. Do not infer export or importability from a label alone.
+sub classify_zfs_label {
+    my ($info,$zdev) = @_;
+    my $format = $^O eq 'linux' ? 'ZFS' : 'FreeBSD ZFS';
+    my $map = imported_pools_by_guid();
+    my $pool = $map && $map->{$info->{guid}};
+    if (!$map || ($zdev && (!$pool || $pool ne $zdev->{pool}))) {
+        return ($format,'','-',$text{media_labels});
     }
-    $zdb_label_cache{$dev} = undef;
-    return undef;
+    return ($format,'','-',undef,$info) unless $pool;
+    my ($usage,$role) = _zfs_usage_role_from_zdev($zdev || {pool=>$pool,vdev_type=>'data'});
+    return ($format,$usage,$role);
+}
+
+sub zdb_label_info {
+    my ($dev,$verify_clear) = @_;
+    my $cmd = 'zdb -l '.shell_quote($dev).' 2>&1';
+    my $out = `$cmd`;
+    my $rc = $?;
+    return unless defined $out;
+    # Exit 2 also occurs if none of the labels could be read due to I/O
+    # errors. After a clear, require all four slots to be accounted for.
+    if ($rc == 512) {
+        return {empty=>1} if !$verify_clear && $out eq '';
+        my $expected = join "\n", map { "failed to unpack label $_" } 0..3;
+        chomp $out;
+        return $out eq $expected ? {empty=>1} : undef;
+    }
+    return if $rc;
+    my %ids = map { $_ => 1 } $out =~ /^\h*pool_guid:\h+(\d+)\h*$/mg;
+    return unless keys(%ids) == 1;
+    my ($guid) = keys %ids;
+    my ($name) = $out =~ /^\h*name:\h+'([^'\r\n]+)'/m;
+    return {guid=>$guid, name=>$name};
 }
 
 sub _zfs_usage_role_from_zdev {
@@ -2127,7 +2310,7 @@ sub classify_partition_row {
     my $is_zfs_type = ($raw eq '516e7cba-6ecf-11d6-8ff8-00022d09712b' ||
                        $t =~ /zfs/ || ($args{'entry_part_type'}||'') =~ /zfs/i);
 
-    if ($is_zfs_type && has_command('zdb')) {
+    if ($is_zfs_type && ($^O eq 'freebsd' || has_command('zdb'))) {
         my $dev_path;
         if ($args{'part_name'}) {
             $dev_path = "/dev/".$args{'part_name'};
@@ -2135,27 +2318,14 @@ sub classify_partition_row {
             my $sep = ($args{'scheme'} && $args{'scheme'} eq 'GPT') ? 'p' : 's';
             $dev_path = "/dev/".$args{'base_device'}.$sep.$args{'part_num'};
         }
-        my $canon = $dev_path ? _canon_device_path($dev_path) : undef;
+        my $canon = $^O eq 'freebsd' ? $dev_path : _canon_device_path($dev_path);
         if ($canon) {
             my $info = zdb_label_info($canon);
+            if ($^O eq 'freebsd' && !$info && !$zdev) {
+                return ($format,$usage,$role,$text{media_labels});
+            }
             if ($info && $info->{'guid'}) {
-                my %guid_map = imported_pools_by_guid();
-                my $pool_name = $guid_map{$info->{'guid'}};
-                $format = ($^O eq 'linux') ? 'ZFS' : 'FreeBSD ZFS';
-                my $z_data = $text{'disk_zfs_data'} || 'ZFS Data';
-                if ($pool_name) {
-                    my $inzfs_txt = $text{'disk_inzfs'} || 'In ZFS pool';
-                    $usage = $inzfs_txt.' '.$pool_name;
-                    $role = $z_data;
-                    if ($zdev && $zdev->{'pool'} eq $pool_name) {
-                        (undef, $role) = _zfs_usage_role_from_zdev($zdev);
-                    }
-                } else {
-                    my $label = $info->{'name'} || 'unknown';
-                    $usage = "ZFS label $label is inactive, former member of pool $label";
-                    $role = $z_data;
-                }
-                return ($format, $usage, $role);
+                return classify_zfs_label($info,$zdev);
             }
         }
     }
@@ -2208,6 +2378,7 @@ sub classify_partition_row {
     elsif (defined $type_desc && $type_desc =~ /linux-lvm/i) { $format = 'Linux LVM'; }
     elsif (defined $type_desc && $type_desc =~ /linux-raid/i) { $format = 'Linux RAID'; }
     elsif (defined $type_desc && $type_desc =~ /ntfs/i) { $format = 'NTFS'; }
+    elsif (defined $type_desc && $type_desc =~ /^exfat$/i) { $format = 'exFAT'; }
     elsif (defined $type_desc && $type_desc =~ /fat32/i) { $format = 'FAT32'; }
     elsif (defined $type_desc && $type_desc =~ /fat|msdos/i) { $format = 'FAT'; }
     elsif (defined $type_desc && $type_desc =~ /ms-basic/i) { $format = 'FAT/NTFS'; }

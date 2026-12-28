@@ -3,7 +3,12 @@ use warnings;
 use Test::More;
 use Time::Local qw(timelocal);
 
-sub h { return $_[0] }
+BEGIN { $INC{'WebminCore.pm'}=1 }
+sub init_config {}
+sub foreign_require {}
+sub get_module_acl { () }
+sub html_escape { $_[0] }
+require './zfsmanager-lib.pl';
 require './smart-monitor.pl';
 
 my $rows = { 'tank/a' => {disk => '/dev/ada1', level => 'OK', health => 'PASSED', temp => '38 C'} };

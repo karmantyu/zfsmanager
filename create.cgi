@@ -1,16 +1,19 @@
 #!/usr/bin/env perl
 
 require './zfsmanager-lib.pl';
+local $display_probes = {};
+local $ENV{LC_ALL} = 'C';
 ReadParse();
+local @footer;
 
-if ($in{'pool'} && !is_valid_pool_name($in{'pool'})) { error($text{'error_invalid_pool'} || "Invalid pool name"); }
-if ($in{'parent'} && !is_valid_zfs_name($in{'parent'}) && !is_valid_pool_name($in{'parent'})) { error("Invalid parent name"); }
-if ($in{'zfs'} && !is_valid_zfs_name($in{'zfs'})) { error($text{'error_invalid_zfs'} || "Invalid filesystem name"); }
-if ($in{'rename'} && !is_valid_zfs_name($in{'rename'})) { error("Invalid rename target"); }
-if ($in{'destroy_zfs'} && !is_valid_zfs_name($in{'destroy_zfs'})) { error("Invalid filesystem name"); }
-if ($in{'destroy_pool'} && !is_valid_pool_name($in{'destroy_pool'})) { error("Invalid pool name"); }
-if ($in{'clone'} && !is_valid_zfs_name($in{'clone'})) { error("Invalid snapshot name"); }
-if ($in{'dir'} && $in{'dir'} =~ /[\r\n\0]/) { error("Invalid directory path"); }
+if ($in{'pool'} && !is_valid_pool_name($in{'pool'})) { zfs_error($text{'error_invalid_pool'} || "Invalid pool name"); }
+if ($in{'parent'} && !is_valid_zfs_name($in{'parent'}) && !is_valid_pool_name($in{'parent'})) { zfs_error("Invalid parent name"); }
+if ($in{'zfs'} && !is_valid_zfs_name($in{'zfs'})) { zfs_error($text{'error_invalid_zfs'} || "Invalid filesystem name"); }
+if ($in{'rename'} && !is_valid_zfs_name($in{'rename'})) { zfs_error("Invalid rename target"); }
+if ($in{'destroy_zfs'} && !is_valid_zfs_name($in{'destroy_zfs'})) { zfs_error("Invalid filesystem name"); }
+if ($in{'destroy_pool'} && !is_valid_pool_name($in{'destroy_pool'})) { zfs_error("Invalid pool name"); }
+if ($in{'clone'} && !is_valid_zfs_name($in{'clone'})) { zfs_error("Invalid snapshot name"); }
+if ($in{'dir'} && $in{'dir'} =~ /[\r\n\0]/) { zfs_error("Invalid directory path"); }
 
 my %createopts = create_opts();
 my %proplist = properties_list();
@@ -56,23 +59,49 @@ my %acl_tooltips = (
 	'aclmode' => 'Controls how an ACL is modified during a chmod operation.'
 );
 
+sub validation_script {
+    my $style = feedback_style('danger');
+    return <<EOF;
+<script>
+function zfsFormError(form, message) {
+    var box = form.querySelector('.zm-validation');
+    if (!box) {
+        box = document.createElement('div');
+        box.className = 'zm-validation alert alert-danger';
+        box.setAttribute('role','alert');
+        box.style.cssText = '$style;padding:12px;margin:10px 0';
+        box.tabIndex = -1;
+        form.appendChild(box);
+    }
+    box.textContent = message;
+    box.focus();
+}
+</script>
+EOF
+}
+
 #create zpool
-if ($in{'create'} =~ "zpool")
+if (exists $in{reuse}) {
+    require './reuse.pl';
+    reuse_preview();
+    @footer = ('create.cgi?create=zpool&xnavigation=1',$text{new_pool});
+} elsif ($in{'create'} =~ "zpool")
 {
 	require_acl_permission('upool_properties', 'Permission denied');
-	ui_print_header(undef, "Create Pool", "", undef, 1, 0);
+	ui_print_header(undef, $text{new_pool}, "", 'intro', 1, 0);
 	print ui_form_start("cmd.cgi", "post", undef, "onsubmit='return validatePool(this)'");
 	print ui_csrf_hidden();
 	print ui_hidden('cmd', 'createzpool');
-	print ui_hidden('create', 'zpool');
+	print ui_hidden('dryrun', '0');
 
 	# Section 1: Pool Configuration
 	print ui_table_start("Pool Configuration", 'width=100%');
-	print ui_table_row('Pool Name', ui_textbox('pool', $in{'pool'}, 40));
+	print ui_table_row($text{pool_name}, ui_textbox('pool', $in{'pool'}, 40));
 	print ui_table_row('Mount Point (blank for default)', ui_filebox('mountpoint', $in{'mountpoint'}, 40, undef, undef, 1));
 	if (!$in{'version'}) { $in{'version'} = 'default'; }
 	print ui_table_row('Pool Version', ui_select('version', $in{'version'}, ['default', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '28'], 1, 0, 1));
-	print ui_table_row('Force Creation', ui_checkbox('force', '-f', 'Force use of disks, even if they are in use.'));
+	print ui_table_row('ashift', ui_select('ashift', $in{ashift} || 'auto', ['auto',9..16], 1, 0, 1));
+    print ui_table_row($text{force_label}, ui_checkbox('force', '-f', $text{force_hint})) if has_acl_permission('uforce_pool');
 	print ui_table_end();
 
 	# Section 2: Filesystem Properties
@@ -103,11 +132,12 @@ if ($in{'create'} =~ "zpool")
 	# Section 3: Device Configuration
 	print ui_table_start("Device Configuration:", "width=100%", undef);
 	if (!$in{'vdev'}) { $in{'vdev'} = 'stripe'; }
-	$in{'filter_boot'} = 1 if !defined $in{'filter_boot'};
-	$in{'filter_used'} = 1 if !defined $in{'filter_used'};
-	my $boot_label = $in{'filter_boot'} ? "Show Boot Disks" : "Hide Boot Disks";
-	my $boot_val   = $in{'filter_boot'} ? 0 : 1;
-	my $used_label = $in{'filter_used'} ? "Show Used Disks" : "Hide Used Disks";
+    $in{filter_boot} = ($in{filter_boot} // '1') eq '0' ? 0 : 1;
+    $in{filter_used} = ($in{filter_used} // '1') eq '0' ? 0 : 1;
+    print ui_hidden('filter_boot',$in{filter_boot}), ui_hidden('filter_used',$in{filter_used});
+    my $boot_label = $in{filter_boot} ? $text{show_boot} : $text{hide_boot};
+    my $boot_val   = $in{filter_boot} ? 0 : 1;
+    my $used_label = $in{filter_used} ? $text{show_used} : $text{hide_used};
 	my $used_val   = $in{'filter_used'} ? 0 : 1;
 	my $filter_used_js = js_escape($in{'filter_used'});
 	my $filter_boot_js = js_escape($in{'filter_boot'});
@@ -117,42 +147,37 @@ if ($in{'create'} =~ "zpool")
 
 	print ui_table_row("VDEV Type", ui_select('vdev', $in{'vdev'}, ['stripe', 'mirror', 'raidz1', 'raidz2', 'raidz3'], 1, 0, 1) . $filters);
 	my $disks = list_disk_ids($in{'filter_boot'}, $in{'filter_used'});
-	my @disk_opts;
-	foreach my $label (sort keys %{$disks->{byid}}) {
-		push @disk_opts, [ $disks->{byid}->{$label}, $label ];
-	}
-	my $max_label_len = 0;
-	foreach my $opt (@disk_opts) {
-		my $label = $opt->[1];
-		$label =~ s/<[^>]*>//g;
-		my $len = length($label);
-		$max_label_len = $len if ($len > $max_label_len);
-	}
-	my $select_style = "style='width:100%; min-width:${max_label_len}ch'";
-	my @selected_disks = split(/\0|;/, $in{'devs'});
-	my %sel_map = map { $_ => 1 } @selected_disks;
-	my @avail_opts;
-	my @sel_opts_full;
-	foreach my $opt (@disk_opts) {
-		if ($sel_map{$opt->[0]}) {
-			push @sel_opts_full, $opt;
-		} else {
-			push @avail_opts, $opt;
-		}
-	}
-	print ui_table_row("Disks", 
-		"<table width='100%'>
-		<tr><td><b>Available</b><br>" .
-		ui_select("devs_avail", undef, \@avail_opts, 10, 1, 0, 0, "$select_style onclick='moveDisks(this, this.form.devs)'") . 
-		"</td></tr>" .
-		"<tr><td><b>Selected</b><br>" .
-		ui_select("devs", undef, \@sel_opts_full, 10, 1, 0, 0, "$select_style onclick='moveDisks(this, this.form.devs_avail)'") . 
-		"</td></tr></table>"
-	);
-	print ui_table_end();
-	print ui_submit('Create', 'create');
-	print "&nbsp;";
-	print ui_button('Dry Run', 'dryrun_btn', undef, "onClick='submitDryRun(this.form)'");
+    print ui_table_end();
+    print media_notices($disks), media_label_table($disks,$config{pool_properties} eq '1'), media_usage_table($disks);
+    my $bsdfdisk = bsdfdisk_root();
+    if ($bsdfdisk && -f "$bsdfdisk/index.cgi") {
+        print "<p><a href='../bsdfdisk/'>".h($text{disk_prepare})."</a></p>";
+    }
+    my @requested = split(/\0|;/, $in{devs} // '');
+    my %selected;
+    $selected{$requested[$_]} = $_ for 0 .. $#requested;
+    my (@available,@chosen);
+    for my $label (sort { disk_sort_key($disks->{byid}{$a}) cmp disk_sort_key($disks->{byid}{$b}) } keys %{$disks->{byid}}) {
+        my $path = $disks->{byid}{$label};
+        my $list = exists $selected{$path} ? \@chosen : \@available;
+        push @$list, [$path,$label];
+    }
+    @chosen = sort { $selected{$a->[0]} <=> $selected{$b->[0]} } @chosen;
+    print result_box('warning',$text{selection_changed}) if @chosen != @requested;
+    if (@available || @chosen) {
+        my $style = "style='width:100%;max-width:100%'";
+        my $rows = @available + @chosen;
+        $rows = 3 if $rows < 3;
+        $rows = 10 if $rows > 10;
+        print '<p><label for="devs_avail">',h($text{disk_available}),'</label><br>',
+            ui_select('devs_avail',undef,\@available,$rows,1,0,0,"$style onclick='moveDisks(this, this.form.devs)'"),'</p>';
+        print '<p><label for="devs">',h($text{disk_selected}),'</label><br>',
+            ui_select('devs',undef,\@chosen,$rows,1,0,0,"$style onclick='moveDisks(this, this.form.devs_avail)'"),'</p>';
+        print ui_submit($text{review_pool},undef,0,q{onclick="this.form.elements.dryrun.value='0'"}),' &nbsp; ',
+            ui_submit($text{dry_run},undef,0,q{onclick="this.form.elements.dryrun.value='1'"});
+    } else {
+        print result_box('info',$text{disk_none});
+    }
 	print ui_form_end();
 	@footer = ("index.cgi?mode=pools&xnavigation=1", $text{'index_return'});
 
@@ -161,6 +186,7 @@ if ($in{'create'} =~ "zpool")
 	my @pool_names = keys %pools;
 	my $pool_list_js = join(",", map { "'".js_escape($_)."'" } @pool_names);
 
+	print validation_script();
 	print <<EOF;
 <script type="text/javascript">
 function moveDisks(src, dest) {
@@ -174,89 +200,53 @@ function moveDisks(src, dest) {
 		}
 	}
 }
-function validatePool(form, skipConfirm) {
+function validatePool(form) {
 	var name = form.pool.value;
 	var nameRegex = /^[a-zA-Z][a-zA-Z0-9_\\-.]*\$/;
 	if (!name || !nameRegex.test(name)) {
-		alert("Invalid Pool Name. Must start with a letter and contain only alphanumeric characters, -, _, or .");
+		zfsFormError(form, "Invalid Pool Name. Must start with a letter and contain only alphanumeric characters, -, _, or .");
 		return false;
 	}
 	var existingPools = [$pool_list_js];
 	if (existingPools.indexOf(name) !== -1) {
-		alert("A pool with name '" + name + "' already exists.");
+		zfsFormError(form, "A pool with name '" + name + "' already exists.");
 		return false;
 	}
 	var devs = form.devs;
-	var force = form.force && form.force.checked;
-	var usedSelected = false;
-	for (var i=0; i<devs.options.length; i++) { devs.options[i].selected = true; }
-	var diskSummary = "";
-	if (devs && devs.options) {
-		if (devs.options.length === 0) {
-			alert("Please select at least one disk.");
-			return false;
-		}
-		for (var i = 0; i < devs.options.length; i++) {
-			var text = devs.options[i].text;
-			if (text.indexOf("color:red") !== -1 || (text.indexOf("[") !== -1 && text.indexOf("]") !== -1 && text.indexOf("[Available]") === -1)) {
-				if (force) {
-					usedSelected = true;
-				} else {
-					alert("Selected disk '" + text.replace(/<[^>]*>/g, "") + "' is already in use. Please deselect it.");
-					return false;
-				}
-			}
-			diskSummary += "- " + text.replace(/<[^>]*>/g, "") + "\\n";
-		}
-	}
-	if (usedSelected) {
-		var warn = "You will DESTROY already used disk(s)! Are you sure!";
-		if (!confirm(warn)) {
-			return false;
-		}
-	}
-	if (skipConfirm) return true;
-	var msg = "About to create pool '" + name + "' with " + devs.options.length + " disk(s):\\n\\n" + diskSummary + "\\nContinue?";
-	return confirm(msg);
-}
-function submitDryRun(form) {
-	if (!validatePool(form, true)) return;
-	var oldTarget = form.target;
-	form.target = "_blank";
-	var input = document.createElement("input");
-	input.type = "hidden";
-	input.name = "dryrun";
-	input.value = "1";
-	form.appendChild(input);
-	form.submit();
-	setTimeout(function() {
-		form.target = oldTarget;
-		form.removeChild(input);
-	}, 100);
+    if (!devs || !devs.options.length) {
+        zfsFormError(form, "$text{select_disk}");
+        return false;
+    }
+    form.devs_avail.selectedIndex = -1;
+    for (var i=0; i<devs.options.length; i++) {
+        devs.options[i].selected = true;
+    }
+    return true;
 }
 </script>
 EOF
-#create zfs file system
-#TODO the $in{'pool'} variable should be changed to $in{'parent'}, but it still works
-} elsif (($in{'create'} =~ "zfs") & ($in{'parent'} eq undef)) {
-	require_acl_permission('uzfs_properties', 'Permission denied');
-	ui_print_header(undef, "Create File System", "", undef, 1, 0);
-	print "<b>Select parent for file system</b>";
-	ui_zfs_list(undef, "create.cgi?create=zfs&xnavigation=1&parent=");
-	@footer = ('index.cgi?mode=zfs&xnavigation=1', $text{'zfs_return'});
-} elsif (($in{'create'} =~ "zfs")) {
-	require_acl_permission('uzfs_properties', 'Permission denied');
-	ui_print_header(undef, "Create File System", "", undef, 1, 0);
-	#Show associated file systems
-	
-	print "Parent file system:";
-	ui_zfs_list($in{'parent'}, "");
-	
-	@tabs = ();
-	push(@tabs, [ "zfs", "Create Filesystem", "create.cgi?mode=zfs&xnavigation=1" ]);
-	push(@tabs, [ "zvol", "Create Volume", "create.cgi?mode=zvol&xnavigation=1" ]);
-	print &ui_tabs_start(\@tabs, "mode", $in{'mode'} || $tabs[0]->[0], 1);
-	
+} elsif (($in{create} // '') eq 'zfs' && !length($in{parent} // '')) {
+    require_acl_permission('uzfs_properties', 'Permission denied');
+    ui_print_header(undef,$text{new_fs},"",'intro',1,0);
+    require './overview.pl';
+    dataset_pool_picker();
+    @footer = ('index.cgi?mode=pools&xnavigation=1', $text{index_return});
+} elsif (($in{create} // '') eq 'zfs') {
+    require_acl_permission('uzfs_properties', 'Permission denied');
+    my $parent = $in{parent};
+    zfs_error($text{invalid_parent_fs}) unless $parent =~ /\A[A-Za-z][A-Za-z0-9._:\/-]*\z/;
+    my $cols = join ',', 'type', grep { length && $_ ne 'type' } split /,/, $config{list_zfs};
+    my %current = list_zfs($parent,$cols);
+    zfs_error($text{invalid_parent_fs}) unless ($current{$parent}{type} // '') eq 'filesystem';
+    ui_print_header(undef,$text{new_fs},"",'intro',1,0);
+    print '<p>',h($text{parent_fs})," &middot; <a href='create.cgi?create=zfs&amp;xnavigation=1'>",
+        h($text{choose_other_pool}),'</a></p>';
+    ui_zfs_list(undef,undef,undef,\%current);
+
+    my $tab_url = 'create.cgi?create=zfs&parent='.u($parent).'&xnavigation=1&mode=';
+    my @tabs = (['zfs',$text{fs_tab},$tab_url.'zfs'],['zvol',$text{vol_tab},$tab_url.'zvol']);
+    print ui_tabs_start(\@tabs,'mode',($in{mode} // '') eq 'zvol' ? 'zvol' : 'zfs',1);
+
 	print &ui_tabs_start_tab("mode", "zfs");
 	
 	print ui_form_start("cmd.cgi", "post", undef, "onsubmit='return validateFsForm(this)'");
@@ -364,13 +354,14 @@ EOF
 			print ui_table_row($key.': ', ui_select($key, $default_val, \@options, 1, 0, 1));
 		}
 	}
+	print validation_script();
 	print <<EOF;
 <script type="text/javascript">
 function validateFsForm(form) {
 	var name = form.zfs.value;
 	var nameRegex = /^[a-zA-Z0-9_\\-.:]+\$/;
 	if (!name || !nameRegex.test(name)) {
-		alert("Invalid Name. Please use alphanumeric characters, -, _, ., or :");
+		zfsFormError(form, "Invalid Name. Please use alphanumeric characters, -, _, ., or :");
 		return false;
 	}
 	var summary = "Create Filesystem Summary:\\n\\n";
@@ -393,13 +384,13 @@ function validateZvolForm(form) {
 	var name = form.zfs.value;
 	var nameRegex = /^[a-zA-Z0-9_\\-.:]+\$/;
 	if (!name || !nameRegex.test(name)) {
-		alert("Invalid Name. Please use alphanumeric characters, -, _, ., or :");
+		zfsFormError(form, "Invalid Name. Please use alphanumeric characters, -, _, ., or :");
 		return false;
 	}
 	var size = form.size.value;
 	var regex = /^\\d+(\\.\\d+)?[KMGTP]?\$/i;
 	if (!size || !regex.test(size)) {
-		alert("Invalid size format. Please use format like 10G, 500M, etc.");
+		zfsFormError(form, "Invalid size format. Please use format like 10G, 500M, etc.");
 		return false;
 	}
 	var summary = "Create Volume Summary:\\n\\n";
@@ -448,7 +439,7 @@ EOF
 	
 } elsif ($in{'import'}) {
 	require_acl_permission('upool_properties', 'Permission denied');
-	ui_print_header(undef, "Import Pool", "", undef, 1, 0);
+	ui_print_header(undef, $text{import_pool}, "", 'intro', 1, 0);
 	print ui_form_start("create.cgi", "get");
 	print ui_hidden('import', '1');
 	print ui_hidden('xnavigation', '1');
@@ -462,13 +453,12 @@ EOF
 	if ($in{'do_search'} || $in{'search'}) {
 		%imports = zpool_imports($in{'dir'}, $in{'destroyed'});
 		if ($zpool_imports_error) {
-			print "<b>Error:</b> ".h($zpool_imports_error)."<br />";
-		}
-		if (!%imports) {
+			print result_box('danger',$zpool_imports_error);
+		} elsif (!%imports) {
 			if ($in{'destroyed'}) {
-				print "<b>No destroyed pools found.</b><br />";
+				print result_box('info','No destroyed pools found.');
 			} else {
-				print "<b>No exported pool to import!</b><br />";
+				print result_box('info','No exported pools found.');
 			}
 		} else {
 			print ui_columns_start([ "Pool", "ID", "State" ]);
@@ -478,10 +468,10 @@ EOF
 				my $id = $imports{$key}{'id'};
 				my $state = $imports{$key}{'state'};
 				my $pool_link = ui_post_action_link($pool, 'cmd.cgi',
-					{ 'cmd' => 'import', 'import' => $pool, 'dir' => $in{'dir'}, 'destroyed' => $in{'destroyed'}, 'xnavigation' => 1 });
+					{ 'cmd' => 'import', 'import' => $id, 'dir' => $in{'dir'}, 'destroyed' => $in{'destroyed'}, 'xnavigation' => 1 });
 				my $id_link = ui_post_action_link($id, 'cmd.cgi',
 					{ 'cmd' => 'import', 'import' => $id, 'dir' => $in{'dir'}, 'destroyed' => $in{'destroyed'}, 'xnavigation' => 1 });
-				print ui_columns_row([$pool_link, $id_link, h($state)]);
+				print ui_columns_row([$pool_link, $id_link, status_badge($state)]);
 			}
 			print ui_columns_end();
 		}
@@ -526,13 +516,14 @@ EOF
 	print ui_table_end();
 	print ui_submit('Create');
 	print ui_form_end();
+	print validation_script();
 	print <<EOF;
 <script type="text/javascript">
 function validateClone(form) {
 	var name = form.zfs.value;
 	var nameRegex = /^[a-zA-Z0-9_\\-.:]+\$/;
 	if (!name || !nameRegex.test(name)) {
-		alert("Invalid Name. Please use alphanumeric characters, -, _, ., or :");
+		zfsFormError(form, "Invalid Name. Please use alphanumeric characters, -, _, ., or :");
 		return false;
 	}
 	return true;
@@ -595,6 +586,7 @@ EOF
         print ui_table_end();
         print ui_submit('Rename');
         print ui_form_end();
+	print validation_script();
 	print <<EOF;
 <script type="text/javascript">
 function validateRename(form) {
@@ -602,7 +594,7 @@ function validateRename(form) {
 	var isSnapshot = form.zfs.value.indexOf('@') !== -1;
 	var nameRegex = isSnapshot ? /^[a-zA-Z0-9_\\-.:]+\$/ : /^[a-zA-Z0-9_\\-./:]+\$/;
 	if (!name || !nameRegex.test(name) || (!isSnapshot && (/^\\//.test(name) || /\\/\$/.test(name) || /\\/\\//.test(name) || /@/.test(name)))) {
-		alert(isSnapshot
+		zfsFormError(form, isSnapshot
 			? "Invalid Name. Please use alphanumeric characters, -, _, ., or :"
 			: "Invalid Name. Please use alphanumeric characters, /, -, _, ., or :");
 		return false;
@@ -612,43 +604,43 @@ function validateRename(form) {
 </script>
 EOF
 	$in{'zfs'} = $in{'rename'};
-} elsif (($in{'create'} =~ "snapshot") &&  ($in{'zfs'} eq undef)) {
-	require_acl_permission('uzfs_properties', 'Permission denied');
-	ui_print_header(undef, $text{'snapshot_new'}, "", undef, 1, 0);
-	%zfs = list_zfs();
-	print ui_columns_start([ "File System", "Used", "Avail", "Refer", "Mountpoint" ]);
-	foreach $key (sort(keys %zfs)) 
-	{
-		my $link = "<a href='create.cgi?create=snapshot&zfs=".u($key)."&xnavigation=1'>".h($key)."</a>";
-		print ui_columns_row([$link, h($zfs{$key}{used}), h($zfs{$key}{avail}), h($zfs{$key}{refer}), h($zfs{$key}{mount}) ]);
-	}
-	print ui_columns_end();
-	@footer = ('index.cgi?mode=snapshot&xnavigation=1', $text{'snapshot_return'});
-#handle creation of snapshot
-} elsif ($in{'create'} =~ "snapshot") {
-	require_acl_permission('uzfs_properties', 'Permission denied');
-	ui_print_header(undef, $text{'snapshot_create'}, "", undef, 1, 0);
-	%zfs = list_zfs($in{'zfs'});
-	print ui_columns_start([ "File System", "Used", "Avail", "Refer", "Mountpoint" ]);
-	foreach $key (sort(keys %zfs)) 
-	{
-		my $link = "<a href='status.cgi?zfs=".u($key)."&xnavigation=1'>".h($key)."</a>";
-		print ui_columns_row([$link, h($zfs{$key}{used}), h($zfs{$key}{avail}), h($zfs{$key}{refer}), h($zfs{$key}{mount}) ]);
-	}
-	print ui_columns_end();
-	#show list of snapshots based on filesystem
-	print "Snapshots already on this filesystem: <br />";
-	%snapshot = list_snapshots();
-	print ui_columns_start([ "Snapshot", "Used", "Refer" ]);
-	foreach $key (sort(keys %snapshot)) 
-	{
-		if (index($snapshot{$key}{name}, $in{'zfs'}."@") == 0 ) {
-			my $link = "<a href='status.cgi?snap=".u($snapshot{$key}{name})."&xnavigation=1'>".h($snapshot{$key}{name})."</a>";
-			print ui_columns_row([$link, h($snapshot{$key}{used}), h($snapshot{$key}{refer}) ]);
-		}
-	}
-	print ui_columns_end();
-	print ui_create_snapshot($in{'zfs'});
+} elsif (($in{create} // '') eq 'snapshot') {
+    zfs_error('Permission denied') unless can_create_snapshot();
+    require './overview.pl';
+    my $name = $in{zfs} // '';
+    my $pool = $in{pool};
+    # A legacy dataset bookmark already identifies its pool.
+    ($pool) = split m{/},$name,2 if !defined $pool && length $name;
+    zfs_error($text{snap_invalid}) if defined $pool && $pool !~ /\A[A-Za-z][A-Za-z0-9._-]*\z/;
+    zfs_error($text{snap_invalid}) if length $name && !snapshot_source_valid($name,$pool);
+    my $title = length($name) ? $text{snapshot_create} : defined($pool) ? $text{snapshot_new} : $text{tab_snap};
+    ui_print_header(undef,$title,"",'intro',1,0);
+    if (!defined $pool) {
+        overview_styles();
+        print '<p>',h($text{snap_choose_pool}),'</p>';
+        snapshot_overview(1);
+        @footer = ('index.cgi?mode=snapshot&xnavigation=1',$text{snapshot_return});
+    } elsif (!length $name) {
+        overview_styles();
+        print '<h3>',h($pool),'</h3>';
+        snapshot_dataset_picker($pool);
+        @footer = ('index.cgi?mode=snapshot&pool='.u($pool).'&xnavigation=1',h($pool),
+                   'index.cgi?mode=snapshot&xnavigation=1',$text{all_snap_pools});
+    } else {
+        my %target = list_zfs($name,'type,used,avail,refer,mountpoint');
+        zfs_error($text{snap_invalid}) unless exists $target{$name} &&
+            ($target{$name}{type} // '') =~ /\A(?:filesystem|volume)\z/;
+        ui_zfs_list(undef,undef,undef,\%target,'type,used,avail,refer,mountpoint');
+        print ui_create_snapshot($name);
+        print '<h4>',h($text{tab_snap}),'</h4>';
+        my $scope = "-d1 $name";
+        my $props = 'used,refer,creation';
+        my %snaps = list_snapshots($scope,$props);
+        if (%snaps) { ui_list_snapshots($scope,0,$props,\%snaps) }
+        else { print result_box('info',$text{empty_snaps}) }
+        @footer = ('create.cgi?create=snapshot&pool='.u($pool).'&xnavigation=1',$text{snapshot_new},
+                   'index.cgi?mode=snapshot&pool='.u($pool).'&xnavigation=1',h($pool));
+    }
 }
 
 if (@footer) { ui_print_footer(@footer); 

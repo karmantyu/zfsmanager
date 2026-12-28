@@ -6,7 +6,7 @@ use File::Temp ();
 use Fcntl qw(:flock);
 use JSON::PP ();
 use POSIX ();
-our ($module_var_directory);
+our ($module_var_directory, %text);
 
 # Cron must resolve the module before it can load any versioned Webmin code.
 sub smart_cron_command {
@@ -54,7 +54,10 @@ sub collect_smart_readings {
             my $temp = smart_temperature($data);
             my $level = smart_level($temp, $health);
             $level = 'UNKNOWN' if $level eq 'OK' && $health eq 'Unknown';
-            $readings{"$pool/$dev"} = {disk => $disk // '-', temp => $temp, health => $health, level => $level};
+            my ($reason) = $data =~ /^Probe: (\w+)/;
+            my ($serial) = $data =~ /^Serial Number:\h*(.+?)\h*$/mi;
+            $readings{"$pool/$dev"} = {disk => $disk // '-', temp => $temp, health => $health, level => $level,
+                reason => $reason || ($health eq 'Unknown' ? 'unavailable' : ''), serial => $serial // ''};
         }
     }
     die "Cannot parse pool inventory\n" if !%readings && $out !~ /no pools available/i;
@@ -155,51 +158,92 @@ sub ui_smart_summary {
     # Anchor the deadline to the first run after the reading, even if later runs were missed.
     my $stale = !$updated || $updated > $now + 60 ||
                 (defined $due ? $now >= $due + 5 * 60 : $now - $updated > 15 * 60);
-    my $status = !$total ? 'No disks reported' : $stale ? 'SMART readings stale' :
-                 !$next ? 'Recent SMART readings' : 'SMART monitoring active';
-    my $color = $stale || !$total || !$next ? '#b67508' : '#198754';
+    my $status = !$total ? ($text{smart_empty} || 'No disks reported') : $stale ? ($text{smart_old} || 'SMART readings stale') :
+                 !$next ? ($text{smart_recent} || 'Recent SMART readings') : ($text{smart_active} || 'SMART monitoring active');
+    my $level = $stale || !$total || !$next ? 'warning' : 'success';
     my $html = "<section aria-label='SMART monitoring' style='margin:12px 0;padding:12px;border:1px solid #8885;border-radius:6px'>";
-    $html .= "<strong><span style='color:$color'>&#9679;</span> $status</strong>";
+    $html .= status_badge($status,$level);
     $html .= "<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:12px 0'>";
     my $format = sub { h(POSIX::strftime($_[0], localtime($_[1]))) };
-    my $last = $updated ? $format->('%Y-%m-%d %H:%M:%S', $updated) : 'Unavailable';
+    my $last = $updated ? $format->('%Y-%m-%d %H:%M:%S', $updated) : ($text{smart_missing} || 'Unavailable');
     my $same_day = $next && $format->('%Y%m%d', $next) eq $format->('%Y%m%d', $now);
-    my $scheduled = $next ? $format->($same_day ? '%H:%M' : '%Y-%m-%d %H:%M', $next) : 'Unverified';
-    my $avg = $measured ? "$summary->{average} &deg;C" : 'Unavailable';
+    my $scheduled = $next ? $format->($same_day ? '%H:%M' : '%Y-%m-%d %H:%M', $next) : ($text{smart_unverified} || 'Unverified');
+    my $avg = $measured ? "$summary->{average} &deg;C" : ($text{smart_missing} || 'Unavailable');
     $avg .= " <small>($measured of $total)</small>" if $measured && $measured < $total;
-    my $peak = $measured ? "$summary->{max} &deg;C &mdash; ".h(join(', ', @{$summary->{hottest}})) : 'Unavailable';
-    for my $item (['Healthy disks', "$healthy / $total"], ['Average temperature', $avg],
-                  ['Highest temperature', $peak], ['Last SMART check', $last], ['Next scheduled check', $scheduled]) {
+    my $peak = $measured ? "$summary->{max} &deg;C &mdash; ".h(join(', ', @{$summary->{hottest}})) : ($text{smart_missing} || 'Unavailable');
+    for my $item ([($text{smart_healthy} || 'Healthy disks'), "$healthy / $total"], [($text{smart_avg} || 'Average temperature'), $avg],
+                  [($text{smart_peak} || 'Highest temperature'), $peak], [($text{smart_last} || 'Last SMART check'), $last], [($text{smart_next} || 'Next scheduled check'), $scheduled]) {
         $html .= "<div style='overflow-wrap:anywhere'><small>$item->[0]</small><br><strong>$item->[1]</strong></div>";
     }
     $html .= '</div>';
-    $html .= '<p>These are historical readings. Check the monitoring job and server clock.</p>' if $stale;
-    $html .= '<p>Could not verify the root cron schedule. Check Scheduled Cron Jobs.</p>' unless $next;
+    $html .= '<p>'.h($text{smart_late} || 'These are historical readings. Check the monitoring job and server clock.').'</p>' if $stale;
+    $html .= '<p>'.h($text{smart_cron} || 'Could not verify the root cron schedule. Check Scheduled Cron Jobs.').'</p>' unless $next;
     for my $path (@{$summary->{alerts}}) {
         my $disk = $summary->{disks}{$path};
         my $temp = defined $disk->{temp} ? "$disk->{temp} &deg;C" : 'Temperature unavailable';
         my $ids = join(', ', @{$disk->{ids}});
-        my $health = join(', ', map { $rows->{$_}{health} } @{$disk->{ids}});
-        $html .= '<div><b>'.h($disk->{level}).'</b> &nbsp; '.h($path).' &mdash; '.$temp.
+        my $health = join(', ', map {
+            my $r = $rows->{$_};
+            $r->{health}.($r->{reason} ? ' ('.($text{'probe_'.$r->{reason}} || $r->{reason}).')' : '')
+        } @{$disk->{ids}});
+        $html .= '<div>'.status_badge($disk->{level}).' &nbsp; '.h($path).' &mdash; '.$temp.
                  ' &middot; SMART '.h($health).' &middot; '.h($ids).'</div>';
     }
-    return $html.'</section>';
+    return $html.history_panel($rows,$summary).'</section>';
+}
+
+# Keep a bounded history in the same atomically replaced file as the sample.
+sub update_history {
+    my ($previous,$current,$now) = @_;
+    for my $key (keys %$current) {
+        my $row = $current->{$key};
+        my $old = $previous->{$key};
+        my @samples;
+        if ($old && $old->{disk} eq $row->{disk} && ($old->{serial} // '') eq ($row->{serial} // '') &&
+                ref($old->{history}) eq 'ARRAY') {
+            @samples = grep { ref($_) eq 'ARRAY' && @$_ == 2 && $_->[0] =~ /^\d+$/ &&
+                $_->[0] < $now && $_->[1] =~ /^-?\d+$/ } @{$old->{history}};
+        }
+        push @samples, [$now,0+$1] if $row->{temp} =~ /^(-?\d+)\s*C$/;
+        splice @samples, 0, @samples-24 if @samples > 24;
+        $row->{history} = \@samples;
+    }
+}
+
+sub history_panel {
+    my ($rows,$summary) = @_;
+    my $html = '<details><summary>'.h($text{smart_history} || 'Temperature history').'</summary>';
+    for my $disk (sort keys %{$summary->{disks}}) {
+        my $row = $rows->{$summary->{disks}{$disk}{ids}[0]};
+        my @samples = ref($row->{history}) eq 'ARRAY' ? @{$row->{history}} : ();
+        my @points;
+        for my $s (@samples) {
+            next unless ref($s) eq 'ARRAY' && $s->[0] =~ /^\d{1,10}$/ && $s->[1] =~ /^-?\d+$/;
+            push @points, '<span style="display:inline-block;margin:.3em">'.h(POSIX::strftime('%m-%d %H:%M', localtime $s->[0])).
+                ' <b>'.h($s->[1]).' &deg;C</b></span>';
+        }
+        $html .= '<details><summary>'.h($disk).' &middot; '.h($row->{temp}).'</summary>';
+        $html .= disk_links($disk) if defined &disk_links;
+        $html .= '<p>'.join(' ',@points).'</p></details>';
+    }
+    return $html.'</details>';
 }
 
 sub run_smart_monitor {
-    my ($dir) = @_;
+    my ($dir,$manual) = @_;
     die "Missing Webmin module state directory\n" unless $dir && -d $dir;
     open my $lock, '>>', "$dir/smart-state.lock" or die "Cannot lock SMART state: $!";
     flock($lock, LOCK_EX | LOCK_NB) or die "Another SMART check is running\n";
     my $previous = read_smart_state($dir);
     my $current = collect_smart_readings();
+    update_history($previous,$current,time);
     my @messages = smart_changes($previous, $current);
     my $tmp = File::Temp->new(DIR => $dir, TEMPLATE => '.smart-XXXXXXXX');
     print {$tmp} JSON::PP::encode_json($current) or die "Cannot save SMART state: $!";
     close $tmp or die "Cannot close SMART state: $!";
     rename($tmp->filename, "$dir/smart-state.json") or die "Cannot update SMART state: $!";
     for my $message (@messages) {
-        print "ZFS Manager: $message\n";  # cron sends output to MAILTO
+        print "ZFS Manager: $message\n" unless $manual;  # cron sends output to MAILTO
         system('logger', '-t', 'zfsmanager', $message);
     }
 }

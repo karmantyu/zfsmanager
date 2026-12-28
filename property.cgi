@@ -4,10 +4,10 @@ require './zfsmanager-lib.pl';
 ReadParse();
 use Data::Dumper;
 
-if ($in{'zfs'} && !is_valid_zfs_name($in{'zfs'})) { error($text{'error_invalid_zfs'} || "Invalid filesystem name"); }
-if ($in{'pool'} && !is_valid_pool_name($in{'pool'})) { error($text{'error_invalid_pool'} || "Invalid pool name"); }
-if ($in{'property'} && !is_valid_property_name($in{'property'})) { error($text{'error_invalid_property'} || "Invalid property name"); }
-if ($in{'zfs'} && $in{'pool'}) { error("Specify either zfs or pool, not both"); }
+if ($in{'zfs'} && !is_valid_zfs_name($in{'zfs'})) { zfs_error($text{'error_invalid_zfs'} || "Invalid filesystem name"); }
+if ($in{'pool'} && !is_valid_pool_name($in{'pool'})) { zfs_error($text{'error_invalid_pool'} || "Invalid pool name"); }
+if ($in{'property'} && !is_valid_property_name($in{'property'})) { zfs_error($text{'error_invalid_property'} || "Invalid property name"); }
+if ($in{'zfs'} && $in{'pool'}) { zfs_error("Specify either zfs or pool, not both"); }
 
 ui_print_header(undef, $text{'property_title'}, "", undef, 1, 1);
 %pool_proplist = pool_properties_list();

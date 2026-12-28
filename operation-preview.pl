@@ -10,18 +10,18 @@ sub operation_inventory {
     my $cmd = "zfs list -H -p $depth -t filesystem,volume,snapshot,bookmark ".
               "-o name,type,guid,createtxg,used,refer,clones,userrefs,mountpoint ".shell_quote($root);
     my $out = `$cmd 2>&1`;
-    error(h($out || 'Cannot read ZFS inventory')) if $? != 0;
+    zfs_error($out || 'Cannot read ZFS inventory') if $? != 0;
     my %rows;
     foreach my $line (split /\n/, $out) {
         my @fields = split /\t/, $line, -1;
-        error('Incomplete ZFS inventory') unless @fields == 9 && $fields[2] =~ /^\d+$/ && $fields[3] =~ /^\d+$/;
+        zfs_error('Incomplete ZFS inventory') unless @fields == 9 && $fields[2] =~ /^\d+$/ && $fields[3] =~ /^\d+$/;
         my %row;
         @row{qw(name type guid txg used refer clones holds mount)} = @fields;
-        error('Unexpected ZFS inventory entry') if exists $rows{$row{name}} ||
+        zfs_error('Unexpected ZFS inventory entry') if exists $rows{$row{name}} ||
             $row{name} !~ m{^\Q$root\E(?:$|[/@#])} || $row{type} !~ /^(filesystem|volume|snapshot|bookmark)$/;
         $rows{$row{name}} = \%row;
     }
-    error('Dataset not found') unless $rows{$root} && $rows{$root}{type} =~ /^(filesystem|volume)$/;
+    zfs_error('Dataset not found') unless $rows{$root} && $rows{$root}{type} =~ /^(filesystem|volume)$/;
     return \%rows;
 }
 
@@ -40,7 +40,7 @@ sub operation_plan {
     my (@targets, %seen);
     if ($batch) {
         @targets = grep { length && !$seen{$_}++ } split /[;\0]/, $in{select};
-        error('Select at least one snapshot') unless @targets;
+        zfs_error('Select at least one snapshot') unless @targets;
         $params{select} = join(';', @targets);
     } else {
         my $field = $pool ? 'pool' : $dataset ? 'zfs' : 'snapshot';
@@ -50,13 +50,13 @@ sub operation_plan {
     my (@rows, @commands, @blocked, %inventories);
     my $remove_newer = 0;
     foreach my $target (@targets) {
-        error('Invalid operation target') unless defined $target && $target =~ m{\A[A-Za-z0-9][A-Za-z0-9_.:/-]*(?:\@[A-Za-z0-9_.:-]+)?\z};
+        zfs_error('Invalid operation target') unless defined $target && $target =~ m{\A[A-Za-z0-9][A-Za-z0-9_.:/-]*(?:\@[A-Za-z0-9_.:-]+)?\z};
         my ($root, $tag) = split /\@/, $target;
-        error('Invalid target type') if ($pool || $dataset) ? defined $tag : !defined $tag;
-        error('Use pool deletion for a pool root') if $dataset && $root !~ m{/};
+        zfs_error('Invalid target type') if ($pool || $dataset) ? defined $tag : !defined $tag;
+        zfs_error('Use pool deletion for a pool root') if $dataset && $root !~ m{/};
         my $inv = $inventories{$root} ||= operation_inventory($root, $pool || $dataset || $recursive);
         my $chosen = $inv->{$target};
-        error('Target no longer exists') unless $chosen && (!defined $tag || $chosen->{type} eq 'snapshot');
+        zfs_error('Target no longer exists') unless $chosen && (!defined $tag || $chosen->{type} eq 'snapshot');
         if ($rollback) {
             push @rows, { %{$inv->{$root}}, action => 'Revert data' }, { %$chosen, action => 'Restore from' };
         }
@@ -113,28 +113,29 @@ sub preview_or_execute {
             if ($in{cmd} eq 'multisnap') {
                 my $result = `$cmd 2>&1`;
                 my $ok = $? == 0;
-                print h($cmd), '<br>', ($ok ? $text{cmd_success} : $text{cmd_error}.' '.h($result)), '<br>';
+                print h($cmd), result_box($ok ? 'success' : 'danger',
+                    $ok ? $text{cmd_success} : $text{cmd_error}.' '.$result);
+                audit_change('multisnap',$plan->{targets}[$i],$ok ? 'ok' : 'failed');
             } else {
                 return @back unless ui_cmd($first, $cmd, 60);
             }
         }
         return ('status.cgi?zfs='.u($root), h($root)) if $rollback || $in{cmd} eq 'snpdestroy';
         return ('index.cgi?mode=pools', 'Pools') if $in{cmd} eq 'pooldestroy';
-        return ('index.cgi?mode=zfs', 'File systems') if $in{cmd} eq 'zfsdestroy';
+        return ('index.cgi?mode=pools&xnavigation=1', $text{index_return}) if $in{cmd} eq 'zfsdestroy';
         return @back;
     }
 
     print $rollback ? '<h3>Rollback preview</h3>' : '<h3>Deletion preview</h3>';
     if ($in{preview_token}) {
-        print '<strong>', ($approved ? 'Complete all confirmations to proceed.' :
-            'The affected objects or options changed. Review the updated preview.'), '</strong><br>';
+        print result_box('warning',$approved ? 'Complete all confirmations to proceed.' :
+            'The affected objects or options changed. Review the updated preview.');
     }
     if ($rollback) {
-        print '<p>All changes to <b>'.h($root).'</b> since '.h($first).
-              ' will be lost. Child datasets are not rolled back. Stop active writers before continuing.</p>';
+        print result_box('warning',"All changes to $root since $first will be lost. Child datasets are not rolled back. Stop active writers before continuing.");
     }
-    print '<p>The entire pool and all its contents will be destroyed.</p>' if $in{cmd} eq 'pooldestroy';
-    print '<p>Each selected snapshot is deleted separately. Some deletions may succeed even if others fail.</p>'
+    print result_box('warning','The entire pool and all its contents will be destroyed.') if $in{cmd} eq 'pooldestroy';
+    print result_box('warning','Each selected snapshot is deleted separately. Some deletions may succeed even if others fail.')
         if $in{cmd} eq 'multisnap';
     print ui_columns_start(['Action', 'Name', 'Type', 'Used', 'Referenced', 'Clones', 'Holds', 'Mountpoint']);
     my %counts;
@@ -153,7 +154,7 @@ sub preview_or_execute {
     }
     my %shown;
     for my $reason (@{$plan->{blocked}}) {
-        print '<strong>'.h($reason).'</strong><br>' unless $shown{$reason}++;
+        print result_box('danger',$reason) unless $shown{$reason}++;
     }
     unless (@{$plan->{blocked}}) {
         print ui_form_start('cmd.cgi', 'post'), ui_csrf_hidden();
